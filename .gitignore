@@ -4,6 +4,8 @@ __pycache__/
 .pytest_cache/
 obj_dir/
 models/
+.venv/
+opentpu.egg-info/
 .claude/
 .tourney/
 tools/tourney/runs/*/agents/

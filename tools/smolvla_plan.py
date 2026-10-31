@@ -5,7 +5,7 @@ stages' tensors and sizes, the design's K-chunk paddings (the plan heals every w
 does not divide, e.g. the expert's 720 -> 768), the DRAM fit per uniform format and what
 staging would cut into expert slot pieces.
 
-    HF_HUB_OFFLINE=1 /tmp/opencode/svl/bin/python tools/smolvla_plan.py
+    HF_HUB_OFFLINE=1 .venv/bin/python tools/smolvla_plan.py      # uv sync --extra smolvla
     ... [--policy DIR] [--vlm DIR] [--target ypcb-00338] [--format bf16]
         [--slot-bytes N]
 """

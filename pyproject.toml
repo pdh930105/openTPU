@@ -11,6 +11,21 @@ dependencies = ["numpy", "textual"]
 # pillow's decode without it; the card's references ran with torchvision 0.29.1 and pillow 12.3.0
 # (docs/minicpmv.md 6)
 minicpmv = ["pillow", "torchvision"]
+# SmolVLA's oracle (tools/smolvla_hf.py): lerobot's torch policy beside the numpy reference, and
+# pytest for the model's tests. lerobot 0.6.1 / torch 2.11.0 / transformers 5.5.4 / numpy 2.2.6
+# are the versions the oracle's ALL PASS ran with (docs/smolvla.md 3 and 6). lerobot 0.6.1 needs
+# Python >= 3.12, so the whole extra carries that marker and the project's >=3.10 stays honest:
+#   uv sync --extra smolvla
+smolvla = ["lerobot==0.6.1; python_version >= '3.12'",
+           "torch==2.11.0; python_version >= '3.12'",
+           "torchvision==0.26.0; python_version >= '3.12'",
+           "transformers==5.5.4; python_version >= '3.12'",
+           "accelerate==1.15.0; python_version >= '3.12'",
+           "num2words==0.5.14; python_version >= '3.12'",
+           "psutil==7.2.2; python_version >= '3.12'",
+           "docopt==0.6.2; python_version >= '3.12'",
+           "numpy==2.2.6; python_version >= '3.12'",
+           "pytest==9.2.0; python_version >= '3.12'"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -28,6 +43,10 @@ otpu-setup = "opentpu.host.pcie_setup:main"
 otpu-i2c = "opentpu.host.i2c:main"
 otpu-memcal = "opentpu.host.memcal:main"
 otpu-ddr4 = "opentpu.host.ddr4:main"
+
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
 include = ["opentpu*"]

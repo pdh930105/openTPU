@@ -9,7 +9,8 @@ through the flow's ten Euler steps. The vision stage gets its own: the SigLIP to
 policy again with two cameras. Reports the relative error of every stage and fails
 the run on one above tolerance.
 
-    HF_HUB_OFFLINE=1 /tmp/opencode/svl/bin/python tools/smolvla_hf.py
+    uv sync --extra smolvla
+    HF_HUB_OFFLINE=1 .venv/bin/python tools/smolvla_hf.py
 """
 from __future__ import annotations
 
