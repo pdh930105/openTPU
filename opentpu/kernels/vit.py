@@ -372,3 +372,20 @@ def vit_merge(v, mw, src, dst, N4: int, R: int, eps: float, chunk: int, mean: bo
         ol.store(dst[w0:w0 + n, :], y)
 
     row_groups(N4, R, group)
+
+
+@ol.jit
+def vit_project(v, w, src, dst, N: int, R: int, C: int = 1024):
+    """dst[r] = src[r] W^T for the N rows (the connector's projection: the pixel_shuffle's
+    regrouped rows [N, K] times the [out, K] weight, no bias). K (the scale^2 x hidden
+    columns) is wider than TMEM holds: the stationary operand fills in D-aligned parts of C
+    columns (quantize_into, each part its own QACT), and one dot streams W's columns."""
+    K = w.shape[1]
+    if K % C or C % ol.block_size():
+        raise CompileError(f"the projection's K {K} in D-aligned parts of {C}")
+    def body(r0, n):
+        st = ol.stationary(n, K)
+        for c0 in ol.static_range(0, K, C):
+            ol.quantize_into(st, ol.load(src[r0:r0 + n, c0:c0 + C]), c0)
+        ol.store(dst[r0:r0 + n, :], ol.dot(st, w))
+    row_groups(N, R, body)

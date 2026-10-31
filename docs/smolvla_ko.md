@@ -60,8 +60,11 @@ numpy만, torch 없이: 손으로 읽는 safetensors 헤더(`read_safetensors`, 
 
 ## 3. 오라클 (`tools/smolvla_hf.py`)
 
-`HF_HUB_OFFLINE=1 /tmp/opencode/svl/bin/python tools/smolvla_hf.py`가 lerobot의 torch
-정책을 numpy fp32 참조 옆에서 같은 입력으로 실행한다. 현재 결과:
+환경은 프로젝트 자신의 것이다: `uv sync --extra smolvla` (pyproject.toml의 `smolvla` extra가
+이 결과가 나온 버전들 -- lerobot 0.6.1, torch 2.11.0, transformers 5.5.4, numpy 2.2.6,
+Python 3.12 -- 을 고정하고, `uv.lock`이 나머지를 잠근다). `HF_HUB_OFFLINE=1
+.venv/bin/python tools/smolvla_hf.py`가 lerobot의 torch 정책을 numpy fp32 참조 옆에서 같은
+입력으로 실행한다. 현재 결과:
 
 ```
 time_embedding                 rel 0.0
@@ -129,12 +132,26 @@ SmolVLM2는 텍스트 레이어 32개를 싣고 오지만 bicmol 정책은 16을
   1,712,128바이트 슬롯 위의 156 텐서가 542 조각으로 잘린다. resident-vs-staged의 최종
   결정은 커널이 존재할 때 MiniCPM-V의 `MAX_PIECE` 계열이 계속 판단한다.
 
-이 계획은 의도적으로 `Spec.image` 아래에 있다: 바이트 주소, 텐서 종류별 처리, 조각 테이블,
-K/V 캐시 영역과 copy 런은 커널 단계의 일이다(`docs/minicpmv.md` 4.5의 서열: 새 연산 없이
-일단 크기를 속이지 않는 것).
+`Spec.image`는 더 이상 스텁이 아니다: `Image`(opentpu/llm/smolvla.py, 커널 단계의 첫 걸음)가
+융합 체크포인트의 텐서를 실행 형식의 바이트 주소에 놓는다 -- Placement의 순서와 절단 그대로,
+모든 행렬은 K를 `S * D` 청크로 0 패딩해 quantize(int8/int4/fp4/nvfp4, `Q.quantize_mxu`)하고
+norm과 bias는 fp32 그대로 -- 그 뒤 정책의 영역들: 텍스트 스택의 K/V 캐시(`cap` 토큰), 타워의
+크롭 작업 영역과 KV 스크래치, connector의 행들, 접두부 임베딩과 마스크(호스트의), 청크의 행,
+time 임베딩, 플로우의 x와 액션. 실제 체크포인트에서: 506 텐서(계획과 같음), 가중치 453.9 MiB
+(스케일 포함, 계획 추정 447.9), cap 512에서 카드 4 GiB 중 489.4 MiB. `load_weights`가 융합
+dict를 만든다(`Reference.from_hf`의 규칙, 정책 사본이 hub 위를 덮는다); 융합은
+`model.vlm_with_expert.vlm.` 접두사 전체를 제거한다(정책 오버레이가 예전에는 `vlm.vlm.*`에
+놓였고 -- 오라클이 통과한 건 이 체크포인트의 VLM 사본이 hub의 것과 같아서 -- 이제 오버레이가
+이겨도 오라클은 여전히 통과한다). 커널의 뷰는 `descriptors()`: 이름별 `q`/`t`,
+`text_layer(li)` / `expert_layer(e)`(크로스 레이어의 재투영은 `cross_kv`), I/O 영역은 Tensor.
 
 ## 6. 도구와 테스트
 
+- 환경: `uv sync --extra smolvla`가 `.venv`를 만든다 -- Python 3.12에 lerobot 0.6.1,
+  torch 2.11.0, transformers 5.5.4, numpy 2.2.6, pytest 9.2.0 (오라클의 ALL PASS가 나온
+  버전들; pyproject.toml의 `smolvla` extra가 고정하고 `uv.lock`이 잠근다. lerobot 0.6.1은
+  Python >= 3.12가 필요해 extra 전체에 마커가 붙었다). `.venv/bin/python`으로 오라클, 플랜,
+  테스트를 실행한다.
 - `tools/smolvla_plan.py` -- 임의 target 설계에 대한 배치 리포트(스테이지 표,
   uniform 형식별 fit, `--pads`로 패딩 폭 전부).
 - `tests/test_smolvla_plan.py`(+test_smolvla.py의 14) -- 손으로 만든 정책/VLM 위의 9
@@ -142,18 +159,27 @@ K/V 캐시 영역과 copy 런은 커널 단계의 일이다(`docs/minicpmv.md` 4
   규칙, 융합 인벤토리가 (절단 반영한) 보유 헤더 바이트와 같음, VLM 텍스트 스택의
   `num_vlm_layers` 절단, 청크 패딩과 슬롯 바이트 위의 행-단위 조각 절단, `Spec.check`
   통과/실패 메시지, bf16/int8/fp4 아래 DRAM fit, `from_hf_shape`의 conv 평면화.
+- `tests/test_smolvla_image.py` -- 5개: Image의 배치(스테이지 순서, K 패딩, 절단),
+  `build`의 round trip(행렬의 바이트가 패딩된 행의 quantizer), `descriptors`(텍스트/익스퍼트
+  레이어, 크로스 레이어의 `cross_kv`), 형식과 한 슬라이스 규칙, `load_weights`가
+  `Reference.from_hf`의 dict와 같음.
+- `tests/test_smolvla_tower.py` -- 4개: ISA 시뮬레이터 위의 tiny 타워와 connector vs
+  `VisionReference`(행마다 코사인 >= 0.999), `host_rows`의 패딩과 위치 id, 실사이즈
+  12층의 38개 프로그램 fit.
 - 위의 오라클 ALL PASS.
 
 ## 7. 여기서 남은 것
 
-커널 단계, 큰 것부터: 타워와 connector를 카드의 MM 경로에(MiniCPM-V의
-`opentpu/kernels/vit.py` 스타일 -- 타워는 pre-norm이라 카드의 ViT 커널이 이미 가정하는
-그대로며, 패치 conv와 LayerNorm은 그곳과 같은 방식으로 접힌다); 익스퍼트의 디코드 --
-LM의 엔진에 이미 기계가 있되 크로스 어텐션 레이어가 빠져 있는데, 익스퍼트는 접두부의
-쓰기가 채운 고정 K/V 캐시를 크로스 어텐션하고 레이어마다 자신의 `k/v_proj`로 다시 투영한다
-(`denoise_step`의 `linear(pk, k_proj)`), LM 경로에 없는 재투영이다; 그 다음 플로우의
-Euler 루프(같은 denoise 스텝 10회, time의 sin/cos 임베딩과 `action_time` MLP들과
-`action_out_proj`), 마지막으로 픽셀을 먹이는 lerobot의 전처리(`resize_with_pad`로 512x512,
-[-1,1] 스케일 -- 호스트의 일, MiniCPM-V의 규칙대로: 호스트가 resize/정규화/컷을 하고 카드가
-곱한다). π0.5(PaliGemma + Gemma expert)와 GR00T N1.6(Cosmos + AdaLN DiT)은 같은 순서 --
-참조, 오라클, 레지스트리, 배치, 커널 -- 로 카드 세션 이후에 온다.
+커널 단계, 큰 것부터. **완료: 타워와 connector** (`opentpu/llm/smolvla.py`의 `Vision`:
+kernels/vit.py의 phase들 -- embed, qkv, attend, out_mlp(타워의 LN bias를 linear의 bias로
+fold) -- 와 connector의 MM 하나인 `vit_project`(K 12288를 `stationary`/`quantize_into`
+part로); `Vision.encode`가 백엔드에서 실행하고 pixel_shuffle 재배열과 NaViT 위치 행은
+호스트; tests/test_smolvla_tower.py: tiny 타워의 행 vs `VisionReference` 코사인
+>= 0.999, 실사이즈 12층 프로그램 fit). 다음: 텍스트 스택의 접두부 prefill(prefix-LM 마스크,
+파장 10000의 RoPE, K/V 캐시 쓰기), 그 다음 익스퍼트의 디코드 -- LM의 엔진에 이미 기계가
+있되 크로스 어텐션 레이어가 빠져 있는데, 익스퍼트는 접두부의 쓰기가 채운 고정 K/V 캐시를
+크로스 어텐션하고 레이어마다 자신의 `k/v_proj`로 다시 투영한다
+(`denoise_step`의 `linear(pk, k_proj)`), LM 경로에 없는 재투영; 그 다음 플로우의 Euler
+루프(같은 denoise 스텝 10회, time의 sin/cos 임베딩과 `action_time` MLP들과
+`action_out_proj`), 마지막으로 픽셀을 먹이는 lerobot의 전처리(`resize_with_pad` 512x512,
+[-1,1] 스케일 -- 호스트의 일). π0.5와 GR00T N1.6은 같은 순서로 온다.

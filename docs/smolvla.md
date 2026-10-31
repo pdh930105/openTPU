@@ -64,8 +64,11 @@ the policy never uses them.
 
 ## 3. The oracle (`tools/smolvla_hf.py`)
 
-`HF_HUB_OFFLINE=1 /tmp/opencode/svl/bin/python tools/smolvla_hf.py` runs lerobot's torch
-policy beside the numpy fp32 reference at the same inputs. Current run:
+The environment is the project's own, built by `uv sync --extra smolvla` (pyproject.toml's
+`smolvla` extra pins the versions this run used -- lerobot 0.6.1, torch 2.11.0, transformers
+5.5.4, numpy 2.2.6, Python 3.12; `uv.lock` carries the rest). `HF_HUB_OFFLINE=1
+.venv/bin/python tools/smolvla_hf.py` runs lerobot's torch policy beside the numpy fp32
+reference at the same inputs. Current run:
 
 ```
 time_embedding                 rel 0.0        embedding identical
@@ -135,12 +138,29 @@ hub's dead 16 layers are nobody's business:
   156 tensors over the 1,712,128-byte slot cut to 542 pieces. The stage-ordering blocks
   (MiniCPM-V's `MAX_PIECE`) continue to decide resident-vs-staged when the kernels exist.
 
-The plan deliberately sits below a `Spec.image`: the byte-level addresses, the per-kind
-treatments, the piece tables, the K/V cache area and the copy runs are the kernel stage's
-work (the `docs/minicpmv.md` 4.5 hierarchy: no new op yet, just no cheating on the sizes).
+The plan's `Spec.image` is no longer a stub: `Image` (opentpu/llm/smolvla.py, the kernels
+stage's first step) places the fused checkpoint's tensors at byte addresses in the run's
+format -- the Placement's order and truncation, every matrix K-padded to whole S * D chunks
+and quantized (int8 / int4 / fp4 / nvfp4, `Q.quantize_mxu`), the norms and biases fp32
+verbatim -- then the policy's areas: the text stack's K/V cache (`cap` tokens), the tower's
+crop work areas and its KV scratch, the connector's rows, the prefix embeddings and masks
+(the host's), the chunk's rows, the time embedding and the flow's x and actions. On the real
+checkpoint: 506 tensors (the plan's), weights 453.9 MiB with the scales (the plan's 447.9
+estimate), 489.4 MiB of the card's 4 GiB at cap 512. `load_weights` composes the fused dict
+(`Reference.from_hf`'s rules, the policy's copies over the hub's); the fusion strips the
+whole `model.vlm_with_expert.vlm.` prefix (the policy's overlays used to land at
+`vlm.vlm.*`, harmless while the oracle passed -- the checkpoint's VLM copies are the hub's
+-- and the oracle still passes with the overlays winning). The kernels' views are
+`descriptors()`: `q`/`t` per name, `text_layer(li)` / `expert_layer(e)` (the cross layers'
+re-projections as `cross_kv`), the I/O areas as Tensors.
 
 ## 6. The tools and tests
 
+- the environment: `uv sync --extra smolvla` builds `.venv` -- Python 3.12 with lerobot
+  0.6.1, torch 2.11.0, transformers 5.5.4, numpy 2.2.6 and pytest 9.2.0, the versions the
+  oracle's ALL PASS ran with (pinned in pyproject.toml's `smolvla` extra, locked in
+  `uv.lock`; lerobot 0.6.1 needs Python >= 3.12, hence the extra's marker). `.venv/bin/python`
+  runs the oracle, the plan and the tests.
 - `tools/smolvla_plan.py` — the placement's report against any target design (the
   stages' tables, the fit per uniform format, the padded widths with `--pads`).
 - `tests/test_smolvla_plan.py` (+test_smolvla.py's 14) — 9 tests around a handmade policy
@@ -149,20 +169,32 @@ work (the `docs/minicpmv.md` 4.5 hierarchy: no new op yet, just no cheating on t
   applied), the hub's layers beyond `num_vlm_layers` dropped, chunk padding and whole-row
   piece cutting over the slot bytes, `Spec.check` pass/fail messages, the DRAM fit under
   bf16/int8/fp4, and `from_hf_shape`'s conv flattening.
+- `tests/test_smolvla_image.py` — 5: the Image's placement (the stage order, the K padding,
+  the truncation), `build`'s round trip (a matrix's bytes are the quantizer's over its
+  padded rows), `descriptors` (the text and expert layers, the cross layers' `cross_kv`),
+  the formats and the one-slice rule, and `load_weights` equal to `Reference.from_hf`'s
+  dict.
+- `tests/test_smolvla_tower.py` — 4: the tiny tower and connector on the ISA simulator vs
+  `VisionReference` (cosine >= 0.999 a row), `host_rows`' padding and position ids, and
+  the real-sized tower's 38 programs tracing for the card.
 - the oracle's ALL PASS above.
 
 ## 7. What remains from here
 
-The kernels stage, biggest to smallest: the tower and connector on the card's MM paths
-(MiniCPM-V's `opentpu/kernels/vit.py` style -- the tower is pre-norm like the card's ViT
-kernels already assume, the patch conv and the LayerNorms fold as they do there); the
-expert's decode, which an LM's engine already has the machinery for except the
-cross-attention layers -- the expert cross-attends the fixed K/V cache the prefix's write
-filled and reloads it per layer with its own `k/v_proj` (`denoise_step`'s
-`linear(pk, k_proj)`), a re-projection the LMs' paths don't have; then the flow's Euler
-loop (10 steps of the same denoise step, the time's sin/cos embedding and the
-`action_time` MLPs and `action_out_proj` per step), and lerobot's preprocessing to feed
-the pixels (`resize_with_pad` to 512x512 and the [-1,1] scale, the host's, as in
-MiniCPM-V's rule: the host resizes, normalizes and cuts; the card multiplies).
-π0.5 (PaliGemma + Gemma expert) and GR00T N1.6 (Cosmos + AdaLN DiT) follow the same
-order -- reference, oracle, registry, placement, kernels -- on the card sessions.
+The kernels stage, biggest to smallest. **Done: the tower and the connector** (`Vision` in
+opentpu/llm/smolvla.py: kernels/vit.py's phases -- embed, qkv, attend, out_mlp with the
+tower's LN biases folded into the linears' -- plus `vit_project`, the connector's one MM,
+its K 12288 in `stationary`/`quantize_into` parts; `Vision.encode` runs them on a backend,
+the pixel_shuffle's regroup and the NaViT position rows on the host; tests/test_smolvla_tower.py:
+a tiny tower's rows vs `VisionReference` at cosine >= 0.999, the real-sized 12-layer
+programs' fit). Next: the text stack's prefix prefill (the prefix-LM masks, the RoPE at
+wavelength 10000, the K/V cache's write), then the expert's decode, which an LM's engine
+already has the machinery for except the cross-attention layers -- the expert cross-attends
+the fixed K/V cache the prefix's write filled and reloads it per layer with its own
+`k/v_proj` (`denoise_step`'s `linear(pk, k_proj)`), a re-projection the LMs' paths don't
+have; then the flow's Euler loop (10 steps of the same denoise step, the time's sin/cos
+embedding and the `action_time` MLPs and `action_out_proj` per step), and lerobot's
+preprocessing to feed the pixels (`resize_with_pad` to 512x512 and the [-1,1] scale, the
+host's, as in MiniCPM-V's rule: the host resizes, normalizes and cuts; the card
+multiplies). π0.5 (PaliGemma + Gemma expert) and GR00T N1.6 (Cosmos + AdaLN DiT) follow the
+same order -- reference, oracle, registry, placement, kernels -- on the card sessions.

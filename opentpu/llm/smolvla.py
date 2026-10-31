@@ -68,8 +68,15 @@ import os
 import struct
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
+
+from .. import fp32 as F
+from .. import quant as Q
+from ..compiler import Affine, KVDesc, QTensor, Tensor as DevTensor, k_scale_bytes
+from ..isasim import Config
+from .qwen3 import _Bump
 
 BIG_NEG = np.float32(-2.3819763e38)       # lerobot's OPENPI_ATTENTION_MASK_VALUE (Gemma's big_neg)
 ROPE_WAVELENGTH = np.float32(10_000.0)    # lerobot's apply_rope `max_wavelength`, not rope_theta
@@ -240,12 +247,15 @@ class Spec:
         if bad:
             raise ValueError("SmolVLA does not map onto this openTPU design: " + "; ".join(bad))
 
-    def image(self, *a, **kw):
-        """Not yet: the kernels stage turns this placement into the DRAM image's byte
-        addresses, formats per tensor kind and the piece tables (MiniCPM-V's
-        `Spec.image`, docs/minicpmv.md 4). Until then a plan run is the card's truth."""
-        raise NotImplementedError("SmolVLA's card image comes with the kernels stage; "
-                                  "see Placement (opentpu/llm/smolvla.py)")
+    def image(self, cfg: Config, W: dict, cap: int = 512, wformat: str = "int8",
+              vision: "VisionSpec | None" = None, rows: int = 256,
+              npatch: int = 1024) -> "Image":
+        """The card's DRAM image (Image): the fused checkpoint's tensors (W, load_weights')
+        at byte addresses in the run's format, the policy's work areas and the text stack's
+        K/V cache. The vision side (the tower's and the connector's work areas) joins with
+        `vision` (VisionSpec); the image is one slice's (the policy runs on one)."""
+        return Image(self, cfg, W, cap=cap, wformat=wformat, vision=vision, rows=rows,
+                     npatch=npatch)
 
 
 
@@ -522,6 +532,395 @@ def default_cfg():
     return board_config()
 
 
+# ---- the card's DRAM image ----------------------------------------------------------
+
+WEIGHT_FORMATS = ("int8", "int4", "fp4", "nvfp4")   # the MXU's weight formats (quantize_mxu)
+
+
+def load_weights(policy_dir, vlm_dir=None) -> dict:
+    """The fused checkpoint as float32 numpy arrays under the reference's names
+    (`Reference.from_hf`'s composition): the VLM's checkpoint first, the policy's `model.*`
+    keys over it (its `model.vlm_with_expert.vlm.*` overlays renamed the same way). The
+    card image's build reads this; the hub's text layers beyond `num_vlm_layers` stay in
+    the dict -- the image drops them, as the Placement does."""
+    policy_dir = Path(policy_dir)
+    if vlm_dir is None:
+        vlm_dir = hf_snapshot(json.loads((policy_dir / "config.json").read_text())["vlm_model_name"])
+    weights = {}
+    weights.update({"vlm." + k: x
+                    for k, x in read_safetensors(next(Path(vlm_dir).glob("*.safetensors"))).items()})
+    for k, x in read_safetensors(next(policy_dir.glob("*.safetensors"))).items():
+        if k.startswith("model.vlm_with_expert.vlm."):
+            # the policy's copy over the hub's, renamed the canonical()'s way: the whole
+            # `model.vlm_with_expert.vlm.` prefix out, `vlm.` in
+            weights["vlm." + k[len("model.vlm_with_expert.vlm."):]] = x
+        elif k.startswith("model."):
+            weights[k[len("model."):]] = x
+        else:
+            weights[k] = x              # the policy's own (the normalize buffers, ...)
+    return weights
+
+
+class Image:
+    """SmolVLA's card DRAM image (one slice): the fused checkpoint's tensors (`W`,
+    load_weights') at byte addresses in the Placement's order (tower, connector, text,
+    expert, heads), every matrix quantized in the run's format with its K zero-padded to
+    whole S * D chunks (the plan's paddings: the text's 960 -> 1024, the expert's 720 ->
+    768, its cross layers' 320 -> 384), the norms and biases fp32 verbatim. After the
+    weights, the policy's areas: the text stack's K/V cache (`cap` tokens of the prefix's;
+    the expert's cross layers read it re-projected, its self layers attend it with the
+    step's own K/V in the tower-style scratch), the tower's crop work areas (the host's
+    patch rows P and position rows E, the residual X, the heads' Q and the outputs O, the
+    KV scratch), the connector's shuffled rows and output, the prefix embeddings and mask
+    rows (the host's), the chunk's rows, the step's time embedding and the flow's x and
+    actions.
+
+    The hub VLM's text layers beyond `num_vlm_layers` are dropped (the policy truncates to
+    them: the Placement's rule). The embedding table and the lm_head are placed like any
+    weight (the plan's parity) -- the policy's runs gather the language rows on the host,
+    so they are placed but unread by the kernels. build() fills the image (one: the policy
+    runs on one slice); `at` names every tensor's addresses, descriptors() gives the
+    kernels' views."""
+
+    def __init__(self, spec: Spec, cfg: Config, W: dict, cap: int = 512, wformat: str = "int8",
+                 vision: "VisionSpec | None" = None, rows: int = 256, npatch: int = 1024):
+        if wformat not in WEIGHT_FORMATS:
+            raise ValueError(f"an unsupported weight format: {wformat} (the MXU's: "
+                             f"{', '.join(WEIGHT_FORMATS)})")
+        if cfg.S != 1:
+            raise ValueError("the policy runs on one slice")
+        spec.check(cfg, vision)
+        self.spec, self.cfg, self.cap = spec, cfg, cap
+        self.wformat, self.vision, self.W = wformat, vision, W
+        D, chunk = cfg.D, cfg.S * cfg.D
+        self.dp = -(-spec.head // D) * D              # the padded head width (64 -> 128)
+        self.npatch, self.nvis = npatch, (npatch // vision.scale ** 2 if vision else 0)
+        self.kp = (vision.channels * vision.patch * vision.patch if vision is None else
+                   vision.channels * vision.patch * vision.patch +
+                   (-(vision.channels * vision.patch * vision.patch)) % chunk)
+        order = ("tower", "connector", "text", "expert", "heads")
+        inv = []
+        for name, arr in W.items():
+            st = stage_of(name)
+            if st == "text" and name.startswith("vlm.model.text_model.layers.") \
+                    and int(name.split(".")[4]) >= spec.layers:
+                continue                              # the hub's layers the policy truncates
+            inv.append((name, from_hf_shape(tuple(arr.shape)), st))
+        inv.sort(key=lambda t: (order.index(t[2]), t[0]))
+        b = _Bump()
+        self.tensors, self.at = [], {}
+        for name, shape, st in inv:
+            if len(shape) == 2:
+                n, k = shape
+                kpad = k + (-k) % chunk
+                sizes = (n * Q.row_bytes(kpad, wformat, D), n * Q.scale_bytes(kpad, wformat, D))
+                addrs = (b.alloc(sizes[0]), b.alloc(sizes[1]))
+            else:
+                kpad, sizes, addrs = 0, (4 * shape[0], 0), (b.alloc(4 * shape[0]), 0)
+            self.tensors.append((name, shape, st, kpad, sizes, addrs))
+            self.at[name] = addrs
+        self.weights_end = b.next
+        # the text stack's K/V cache (KVDesc's layout; the expert's cross layers re-project
+        # it, its self layers attend it with the step's own rows in the scratch)
+        self.kv, ksb = [], k_scale_bytes(self.dp, D)
+        for _ in range(spec.layers):
+            heads = {}
+            for h in range(spec.kv_heads):
+                heads[h] = {"k": b.alloc(cap * self.dp), "ks": b.alloc(cap * ksb),
+                            "vt": b.alloc(self.dp * cap), "vs": b.alloc(4 * cap)}
+            self.kv.append(KVDesc(heads, cap, self.dp, D, cfg.S, 0, dv=spec.head))
+        self.kv_bytes = b.next - self.weights_end
+        # the policy's areas (the kernels' contract; the host writes the fp32 inputs)
+        io = {}
+        if vision is not None:
+            C = vision.hidden
+            nvis = self.nvis
+            io.update(P=b.alloc(4 * npatch * self.kp),   # the host's patch rows, window order
+                      E=b.alloc(4 * npatch * C),      # the position table's rows (the host's)
+                      X=b.alloc(4 * npatch * C),      # the tower's residual
+                      Q=b.alloc(4 * vision.heads * npatch * self.dp),   # [heads][npatch, dp]
+                      O=b.alloc(4 * npatch * C),      # the attention's outputs
+                      vis=b.alloc(4 * nvis * C * vision.scale ** 2),    # the shuffled rows
+                      img=b.alloc(4 * nvis * spec.hidden))              # the connector's out
+            kvh = {}
+            for h in range(vision.heads):             # the tower's KV scratch (VitKV's)
+                kvh[h] = {"k": b.alloc(npatch * self.dp), "ks": b.alloc(npatch * ksb),
+                          "vt": b.alloc(self.dp * npatch), "vs": b.alloc(4 * npatch)}
+            io["kv_tower"] = kvh
+        io.update(prefix=b.alloc(4 * rows * spec.hidden),  # the host's prefix embeddings
+                  mask=b.alloc(4 * rows * cap),            # the additive masks (the host's)
+                  chunk=b.alloc(4 * spec.chunk * spec.expert_hidden),
+                  time=b.alloc(4 * spec.expert_hidden),  # the step's time embedding (host's)
+                  x_t=b.alloc(4 * spec.chunk * spec.action_dim),
+                  act=b.alloc(4 * spec.chunk * spec.action_dim))
+        self.io, self.rows = io, rows
+        self.nbytes = b.next
+        if self.nbytes > cfg.DRAM_BYTES:
+            raise MemoryError(f"the policy's image needs {self.nbytes / 2**20:.0f} MiB, "
+                              f"DRAM_BYTES is {cfg.DRAM_BYTES / 2**20:.0f} MiB")
+
+    def weight_bytes(self, stage=None) -> int:
+        """The placed weights' bytes (data and scale rows), a stage's or the total."""
+        return sum(d + s for name, shape, st, kpad, (d, s), addrs in self.tensors
+                   if stage is None or st == stage)
+
+    def build(self, W: dict | None = None) -> np.ndarray:
+        """The DRAM image: every matrix quantized in place (Q.quantize_mxu over its
+        K-padded rows), the fp32 tensors verbatim (ftz), the caches and areas zero. The
+        tower's LayerNorm biases fold into the next linears' (kernels/vit.py's layernorm_q
+        has no bias; MiniCPM-V's rule: W (y + b) = W y + W b, exact) -- the tower's
+        layer_norm{1,2}.bias stay zero in the image and the linears' biases carry them."""
+        W = W or self.W
+        D = self.cfg.D
+        img = np.zeros(self.nbytes, np.uint8)
+
+        def put(addr, a):
+            v = np.ascontiguousarray(a).view(np.uint8).reshape(-1)
+            img[addr:addr + v.size] = v
+
+        folded = {}
+        if self.vision is not None:
+            for i in range(self.vision.layers):
+                p = f"vlm.model.vision_model.encoder.layers.{i}."
+                # LN1's bias into the projections of the normed rows (q, k, v; the out_proj
+                # acts on the attention's output: its bias stays), LN2's into fc1's (fc2's
+                # too acts on the gelu's): vit.py's layernorm_q has no bias
+                for n in ("q_proj", "k_proj", "v_proj"):
+                    folded[p + f"self_attn.{n}.bias"] = \
+                        np.asarray(W[p + f"self_attn.{n}.bias"], np.float32) + \
+                        np.asarray(W[p + f"self_attn.{n}.weight"], np.float32) @ \
+                        np.asarray(W[p + "layer_norm1.bias"], np.float32)
+                folded[p + "mlp.fc1.bias"] = \
+                    np.asarray(W[p + "mlp.fc1.bias"], np.float32) + \
+                    np.asarray(W[p + "mlp.fc1.weight"], np.float32) @ \
+                    np.asarray(W[p + "layer_norm2.bias"], np.float32)
+
+        for name, shape, st, kpad, sizes, (da, sa) in self.tensors:
+            if name in folded:
+                put(da, F.ftz(folded[name]))
+                continue
+            a = np.asarray(W[name], np.float32)
+            if kpad:
+                m = np.zeros((shape[0], kpad), np.float32)
+                m[:, :shape[1]] = a.reshape(shape[0], shape[1])
+                q, s = Q.quantize_mxu(m, self.wformat, D)
+                put(da, q)
+                put(sa, s)
+            else:
+                put(da, F.ftz(a))
+        return img
+
+    def descriptors(self) -> SimpleNamespace:
+        """The kernels' views: `q(name)` / `t(name)` (a placed matrix as QTensor.weight, an
+        fp32 one as Tensor), `text_layer(li)` and `expert_layer(e)` (their weights, norms
+        and K/V; the expert's cross layers' re-projections as `cross_kv`), the I/O areas as
+        Tensors (`io`) and the tower's KV scratch (`kv_tower`, a VitKV over it)."""
+        D, fmt = self.cfg.D, self.wformat
+        placed = {t[0]: t for t in self.tensors}
+
+        def q(name):
+            _, shape, st, kpad, sizes, (da, sa) = placed[name]
+            return QTensor.weight(da, sa, shape[0], kpad, fmt, D)
+
+        def t(name):
+            _, shape, st, kpad, sizes, (da, _sa) = placed[name]
+            return DevTensor(Affine(da), tuple(shape), (1,) * len(shape))
+
+        def stack(prefix, kind):
+            ns = SimpleNamespace(g_in=t(prefix + "input_layernorm.weight"),
+                                 g_post=t(prefix + "post_attention_layernorm.weight"),
+                                 wq=q(prefix + "self_attn.q_proj.weight"),
+                                 wk=q(prefix + "self_attn.k_proj.weight"),
+                                 wv=q(prefix + "self_attn.v_proj.weight"),
+                                 wo=q(prefix + "self_attn.o_proj.weight"),
+                                 wg=q(prefix + "mlp.gate_proj.weight"),
+                                 wu=q(prefix + "mlp.up_proj.weight"),
+                                 wd=q(prefix + "mlp.down_proj.weight"))
+            if kind == "text":
+                ns.kv = None      # (set by text_layer: the layer's own cache)
+            return ns
+
+        def text_layer(li):
+            ns = stack(f"vlm.model.text_model.layers.{li}.", "text")
+            ns.kv = self.kv[li]
+            return ns
+
+        def expert_layer(e):
+            ns = stack(f"vlm_with_expert.lm_expert.layers.{e}.", "expert")
+            ns.norm = t("vlm_with_expert.lm_expert.norm.weight")
+            i = e * self.spec.multiple_of
+            if self.spec.self_attn_every_n and i % self.spec.self_attn_every_n:
+                p = f"vlm_with_expert.lm_expert.layers.{e}.self_attn."
+                ns.cross_kv = (q(p + "k_proj.weight"), q(p + "v_proj.weight"))
+            return ns
+
+        io = {k: _tdesc(v, ((self.rows if k in ("prefix", "mask") else
+                             self.spec.chunk if k in ("chunk", "x_t", "act") else
+                             self.spec.expert_hidden), self.spec.hidden if k == "prefix" else
+                            self.spec.expert_hidden if k in ("chunk", "time") else
+                            self.spec.action_dim))
+              for k, v in self.io.items() if k != "kv_tower"}
+        return SimpleNamespace(q=q, t=t, text_layer=text_layer, expert_layer=expert_layer,
+                               spec=self.spec, cfg=self.cfg, io=io, kv=self.kv)
+
+
+def _tdesc(addr: int, shape) -> DevTensor:
+    shape = tuple(shape)
+    strides, st = [], 1
+    for n in reversed(shape):
+        strides.append(st)
+        st *= n
+    return DevTensor(Affine(addr), shape, tuple(reversed(strides)))
+
+
+class Vision:
+    """The SigLIP tower's and the connector's runs on the card (kernels/vit.py's phases,
+    as MiniCPM-V's VisionImage runs its tower -- without its windows, merger and pieces:
+    SmolVLA's tower is pre-norm with full bidirectional attention over the crop, and its
+    connector is the pixel_shuffle's regroup (the host's: pure data movement, no arithmetic)
+    and one projection. The Image's areas hold the work: P the host's patch rows (the
+    window order (c, kh, kw), K-padded), E the position table's rows at the NaViT
+    bucketized ids, X the residual, the heads' Q, O, the KV scratch, vis the shuffled rows
+    and img the connector's output. The tower's LayerNorm biases fold into the next
+    linears' at the Image's build. encode returns the connector's rows unscaled (the
+    prefix's sqrt(hidden) is embed_prefix's, the host's)."""
+
+    def __init__(self, im: Image):
+        if im.vision is None:
+            raise ValueError("the image has no vision side (Spec.image's vision)")
+        self.im, self.vs = im, im.vision
+        F = self.vs.intermediate
+        chunk = 256 if F % 256 == 0 else F      # the MLP's F chunk (3072: 12 of 256)
+        if F % chunk or chunk % im.cfg.D:
+            raise ValueError(f"the tower's MLP width {F} has no card chunk (256 or F, "
+                             f"a multiple of D {im.cfg.D})")
+        self.chunk = chunk
+        self.dp, self.npatch, self.nvis = im.dp, im.npatch, im.nvis
+        self._prog = {}
+
+    # ---- the kernels' views
+    def descriptors(self):
+        """The phases' `v`: the work area, the embedding's weights, the post norm."""
+        from ..kernels.vit import VitKV
+        im, vs, D = self.im, self.vs, self.im.cfg.D
+        n, dp, d = self.npatch, self.dp, vs.head
+        io, dsc = im.io, im.descriptors()
+        return SimpleNamespace(
+            C=vs.hidden, heads=vs.heads, dp=dp, dv=d,
+            P=_tdesc(io["P"], (n, im.kp)), E=_tdesc(io["E"], (n, vs.hidden)),
+            X=_tdesc(io["X"], (n, vs.hidden)),
+            Q=[_tdesc(io["Q"] + h * n * dp * 4, (n, dp)) for h in range(vs.heads)],
+            O=_tdesc(io["O"], (n, vs.hidden)),
+            kv=VitKV(io["kv_tower"], n, dp, D, 1, 0, dv=d),
+            emb=SimpleNamespace(
+                wp=dsc.q("vlm.model.vision_model.embeddings.patch_embedding.weight"),
+                bp=dsc.t("vlm.model.vision_model.embeddings.patch_embedding.bias")),
+            post=(dsc.t("vlm.model.vision_model.post_layernorm.weight"),
+                  dsc.t("vlm.model.vision_model.post_layernorm.bias")))
+
+    def layer(self, li):
+        """Encoder layer li's weights (its LayerNorm biases folded into the linears' at the
+        Image's build)."""
+        dsc = self.im.descriptors()
+        p = f"vlm.model.vision_model.encoder.layers.{li}."
+        return SimpleNamespace(
+            ln1w=dsc.t(p + "layer_norm1.weight"), ln2w=dsc.t(p + "layer_norm2.weight"),
+            bq=dsc.t(p + "self_attn.q_proj.bias"), bk=dsc.t(p + "self_attn.k_proj.bias"),
+            bv=dsc.t(p + "self_attn.v_proj.bias"), bo=dsc.t(p + "self_attn.out_proj.bias"),
+            b1=dsc.t(p + "mlp.fc1.bias"), b2=dsc.t(p + "mlp.fc2.bias"),
+            wq=dsc.q(p + "self_attn.q_proj.weight"), wk=dsc.q(p + "self_attn.k_proj.weight"),
+            wv=dsc.q(p + "self_attn.v_proj.weight"), wo=dsc.q(p + "self_attn.out_proj.weight"),
+            w1=dsc.q(p + "mlp.fc1.weight"), w2=dsc.q(p + "mlp.fc2.weight"))
+
+    def programs(self, N: int, R: int | None = None, block: int = 256):
+        """One crop of N patches: ({phase: (program, run_args)}, the runs in order). A
+        program per phase and layer (the tower's attention is full over the crop: no
+        windows)."""
+        from ..kernels import vit as VK
+        vs, cfg = self.vs, self.im.cfg
+        R = R or min(16, cfg.act_rows)
+        eps, sc = vs.ln_eps, 1.0 / math.log(2.0) / math.sqrt(vs.head)
+        v = self.descriptors()
+        dsc = self.im.descriptors()
+
+        def tr(kernel, **kw):
+            b = kernel.trace(cfg, 0, {"v": v, **kw})
+            return [b.finish()], list(b.run_args)      # (one program a slice, its run args)
+
+        # the connector's projection runs after the host's shuffle (encode writes vis); its
+        # K (the scale^2 x hidden columns) is wider than TMEM: parts of C columns
+        K = vs.hidden * vs.scale ** 2
+        C = 1024 if K > 1024 and K % 1024 == 0 else K
+        P = {"embed": tr(VK.vit_embed, N=N, R=R)}
+        runs = [("embed", {})]
+        for i in range(vs.layers):
+            lw = self.layer(i)
+            P[f"q{i}"] = tr(VK.vit_qkv, lw=lw, src=v.X, N=N, R=R, eps=eps)
+            P[f"a{i}"] = tr(VK.vit_attend, N=N, scale=sc, block=block)
+            P[f"o{i}"] = tr(VK.vit_out_mlp, lw=lw, dst=v.X, N=N, R=R, eps=eps,
+                            chunk=self.chunk, post=v.post if i == vs.layers - 1 else None)
+            runs += [(f"q{i}", {}), (f"a{i}", {}), (f"o{i}", {})]
+        P["project"] = tr(VK.vit_project,
+                          w=dsc.q("vlm.model.connector.modality_projection.proj.weight"),
+                          src=_tdesc(self.im.io["vis"], (N // vs.scale ** 2, K)),
+                          dst=_tdesc(self.im.io["img"], (N // vs.scale ** 2,
+                                                         self.im.spec.hidden)),
+                          N=N // vs.scale ** 2, R=R, C=C)
+        return P, runs
+
+    def host_rows(self, P, size) -> tuple:
+        """The host's rows of a full grid's crop: its patch rows padded to the card's K
+        (the window order (c, kh, kw)), and the position table's rows at the reference's
+        NaViT bucketized ids (a full grid's fractions are i / n, bucketized right)."""
+        vs, im = self.vs, self.im
+        h, w = size
+        N = h * w
+        n_side = vs.image_size // vs.patch
+        p = np.zeros((N, im.kp), np.float32)
+        p[:, :P.shape[1]] = P
+        boundaries = np.arange(np.float32(1.0) / n_side, np.float32(1.0),
+                               np.float32(1.0) / n_side, dtype=np.float32)
+        frac_h = np.minimum(np.arange(h, dtype=np.float32) * (np.float32(1.0) / h),
+                            np.float32(1.0 - 1e-6))
+        frac_w = np.minimum(np.arange(w, dtype=np.float32) * (np.float32(1.0) / w),
+                            np.float32(1.0 - 1e-6))
+        ids = (np.searchsorted(boundaries, frac_h, side="right")[:, None] * n_side
+               + np.searchsorted(boundaries, frac_w, side="right")[None, :]).reshape(-1)
+        pos = im.W["vlm.model.vision_model.embeddings.position_embedding.weight"]
+        return p, np.asarray(pos[ids], np.float32)
+
+    def encode(self, backend, P, size, cache=None):
+        """One crop through the tower and the connector on `backend` (a qwen3 backend:
+        write, run, read; one that runs words gets each program assembled once): P its patch
+        rows [h w, 3 p^2] in the window order, size its (h, w) in patches (any grid; the
+        policy's is a square). Returns the connector's rows [h w / scale^2, hidden]."""
+        from ..compiler import arg_words
+        vs = self.vs
+        h, w = size
+        N = h * w
+        if N > self.npatch:
+            raise ValueError(f"a crop of {N} patches: the image's work area holds "
+                             f"{self.npatch}")
+        progs = self._prog.get(N)
+        if progs is None:
+            progs = self._prog[N] = self.programs(N)
+        P_, runs = progs
+        p, e = self.host_rows(P, size)
+        s = 0
+        backend.write(s, self.im.io["P"], p)
+        backend.write(s, self.im.io["E"], e)
+        for name, vals in runs:
+            prog, ra = P_[name]
+            backend.run(prog, args=arg_words(ra, vals))
+        x = backend.read(s, self.im.io["X"], 4 * N * vs.hidden).view(np.float32).reshape(N, vs.hidden)
+        nvis = N // vs.scale ** 2
+        backend.write(s, self.im.io["vis"], pixel_shuffle(x[None, :, :], vs.scale)[0])
+        prog, ra = P_["project"]                      # (the shuffle's rows are in vis now)
+        backend.run(prog, args=arg_words(ra, {}))
+        return backend.read(s, self.im.io["img"], 4 * nvis * self.im.spec.hidden) \
+            .view(np.float32).reshape(nvis, self.im.spec.hidden)
+
+
 def apply_rope(x, positions, max_wavelength=ROPE_WAVELENGTH):
     """lerobot's apply_rope: x [B, L, H, D], positions [B, L] (or [B, L, 1]); frequency i at
     the position channels 2i and 2i + D/2 (the halves lerobot splits), wavelength 10_000."""
@@ -611,18 +1010,7 @@ class Reference:
     def from_hf(cls, policy_dir, vlm_dir=None) -> "Reference":
         """A lerobot policy directory over its VLM's checkpoint directory (the policy
         config's `vlm_model_name`'s hub cache snapshot by default)."""
-        policy_dir, vlm_dir = Path(policy_dir), vlm_dir and Path(vlm_dir) or (
-            hf_snapshot(json.loads((Path(policy_dir) / "config.json").read_text())["vlm_model_name"]))
-        spec = Spec.from_hf(policy_dir, vlm_dir)
-        weights = {}
-        weights.update({"vlm." + k: x
-                        for k, x in read_safetensors(next(vlm_dir.glob("*.safetensors"))).items()})
-        for k, x in read_safetensors(next(policy_dir.glob("*.safetensors"))).items():
-            if k.startswith("model.vlm_with_expert.vlm."):
-                weights["vlm." + k[len("model.vlm_with_expert."):]] = x   # the policy's copy over it
-            elif k.startswith("model."):
-                weights[k[len("model."):]] = x
-        return cls(spec, weights)
+        return cls(Spec.from_hf(policy_dir, vlm_dir), load_weights(policy_dir, vlm_dir))
 
     def embed_prefix(self, lang_tokens, lang_pad_mask, state, images=None, image_masks=None):
         """lerobot's embed_prefix in numpy: each image's embeddings first (`images`: a list
