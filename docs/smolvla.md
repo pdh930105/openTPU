@@ -187,14 +187,23 @@ tower's LN biases folded into the linears' -- plus `vit_project`, the connector'
 its K 12288 in `stationary`/`quantize_into` parts; `Vision.encode` runs them on a backend,
 the pixel_shuffle's regroup and the NaViT position rows on the host; tests/test_smolvla_tower.py:
 a tiny tower's rows vs `VisionReference` at cosine >= 0.999, the real-sized 12-layer
-programs' fit). Next: the text stack's prefix prefill (the prefix-LM masks, the RoPE at
-wavelength 10000, the K/V cache's write), then the expert's decode, which an LM's engine
-already has the machinery for except the cross-attention layers -- the expert cross-attends
-the fixed K/V cache the prefix's write filled and reloads it per layer with its own
-`k/v_proj` (`denoise_step`'s `linear(pk, k_proj)`), a re-projection the LMs' paths don't
-have; then the flow's Euler loop (10 steps of the same denoise step, the time's sin/cos
-embedding and the `action_time` MLPs and `action_out_proj` per step), and lerobot's
-preprocessing to feed the pixels (`resize_with_pad` to 512x512 and the [-1,1] scale, the
-host's, as in MiniCPM-V's rule: the host resizes, normalizes and cuts; the card
-multiplies). π0.5 (PaliGemma + Gemma expert) and GR00T N1.6 (Cosmos + AdaLN DiT) follow the
-same order -- reference, oracle, registry, placement, kernels -- on the card sessions.
+programs' fit). **Done: the host's prefix composition** (`Prefix.compose`: the cameras'
+rows sqrt(hidden)-scaled, the language rows gathered and scaled, the state's row, their
+pads/kinds/positions, the RoPE rows at lerobot's wavelength 10000, and the additive mask
+tiles -- kernels/attention.py's `Additive`, -0/-inf, the query groups of MCOLS rows x the
+key blocks of ATTN_BLOCK; `Prefix` writes the Image's prefix/rope/mask areas, tests/
+test_smolvla_prefix.py checks it equal to `Reference.embed_prefix` and
+`make_att_2d_masks` bit for bit). Next: the text stack's prefix kernel -- a rows-run over
+the 16 layers (qwen3's `_attention_rows`/`_mlp` machinery; the differences: the
+prefix-LM additive mask tiles, the RoPE at wavelength 10000 from the written rows, the
+K/V cache's append of all L rows a layer, the 960->1024 padded Ks), then the expert's
+decode, which an LM's engine already has the machinery for except the cross-attention
+layers -- the expert cross-attends the fixed K/V cache the prefix's write filled and
+reloads it per layer with its own `k/v_proj` (`denoise_step`'s `linear(pk, k_proj)`), a
+re-projection the LMs' paths don't have; then the flow's Euler loop (10 steps of the same
+denoise step, the time's sin/cos embedding and the `action_time` MLPs and
+`action_out_proj` per step), and lerobot's preprocessing to feed the pixels
+(`resize_with_pad` to 512x512 and the [-1,1] scale, the host's, as in MiniCPM-V's rule:
+the host resizes, normalizes and cuts; the card multiplies). π0.5 (PaliGemma + Gemma
+expert) and GR00T N1.6 (Cosmos + AdaLN DiT) follow the same order -- reference, oracle,
+registry, placement, kernels -- on the card sessions.

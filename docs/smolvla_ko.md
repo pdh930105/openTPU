@@ -175,9 +175,15 @@ kernels/vit.py의 phase들 -- embed, qkv, attend, out_mlp(타워의 LN bias를 l
 fold) -- 와 connector의 MM 하나인 `vit_project`(K 12288를 `stationary`/`quantize_into`
 part로); `Vision.encode`가 백엔드에서 실행하고 pixel_shuffle 재배열과 NaViT 위치 행은
 호스트; tests/test_smolvla_tower.py: tiny 타워의 행 vs `VisionReference` 코사인
->= 0.999, 실사이즈 12층 프로그램 fit). 다음: 텍스트 스택의 접두부 prefill(prefix-LM 마스크,
-파장 10000의 RoPE, K/V 캐시 쓰기), 그 다음 익스퍼트의 디코드 -- LM의 엔진에 이미 기계가
-있되 크로스 어텐션 레이어가 빠져 있는데, 익스퍼트는 접두부의 쓰기가 채운 고정 K/V 캐시를
+fit). **완료: 호스트의 접두부 구성** (`Prefix.compose`: 카메라 행들 sqrt(hidden) 스케일,
+언어 행 gather 후 스케일, state 행, pad/종류/위치, 파장 10000의 RoPE 행, additive 마스크
+타일 -- kernels/attention.py의 `Additive`(-0/-inf), MCOLS 행의 쿼리 그룹 x ATTN_BLOCK의
+키 블록; `Prefix`가 Image의 prefix/rope/mask 영역에 쓰고, tests/test_smolvla_prefix.py가
+`Reference.embed_prefix`와 `make_att_2d_masks`에 대해 비트 단위로 확인). 다음: 텍스트
+스택의 prefix 커널 -- 16층의 rows-run(qwen3의 `_attention_rows`/`_mlp` 기계; 차이점:
+prefix-LM additive 마스크 타일, 쓴 행들의 파장 10000 RoPE, 층마다 전 L행의 K/V 캐시
+append, 960->1024 패딩된 K), 그 다음 익스퍼트의 디코드 -- LM의 엔진에 이미 기계가 있되
+크로스 어텐션 레이어가 빠져 있는데, 익스퍼트는 접두부의 쓰기가 채운 고정 K/V 캐시를
 크로스 어텐션하고 레이어마다 자신의 `k/v_proj`로 다시 투영한다
 (`denoise_step`의 `linear(pk, k_proj)`), LM 경로에 없는 재투영; 그 다음 플로우의 Euler
 루프(같은 denoise 스텝 10회, time의 sin/cos 임베딩과 `action_time` MLP들과

@@ -76,7 +76,7 @@ from .. import fp32 as F
 from .. import quant as Q
 from ..compiler import Affine, KVDesc, QTensor, Tensor as DevTensor, k_scale_bytes
 from ..isasim import Config
-from .qwen3 import _Bump
+from .qwen3 import _Bump, ATTN_BLOCK
 
 BIG_NEG = np.float32(-2.3819763e38)       # lerobot's OPENPI_ATTENTION_MASK_VALUE (Gemma's big_neg)
 ROPE_WAVELENGTH = np.float32(10_000.0)    # lerobot's apply_rope `max_wavelength`, not rope_theta
@@ -648,7 +648,12 @@ class Image:
                           "vt": b.alloc(self.dp * npatch), "vs": b.alloc(4 * npatch)}
             io["kv_tower"] = kvh
         io.update(prefix=b.alloc(4 * rows * spec.hidden),  # the host's prefix embeddings
-                  mask=b.alloc(4 * rows * cap),            # the additive masks (the host's)
+                  rope=b.alloc(4 * rows * spec.head),      # their RoPE rows (cos, sin)
+                  # the prefix's additive mask tiles (kernels/attention.py's Additive):
+                  # the query groups of MCOLS rows x the key blocks of ATTN_BLOCK, a tile
+                  # MCOLS x (ATTN_BLOCK + 1) (its row stride's pad word)
+                  mask=b.alloc((-(-rows // cfg.MCOLS) * -(-cap // ATTN_BLOCK)
+                                * cfg.MCOLS * (ATTN_BLOCK + 1) * 4)),
                   chunk=b.alloc(4 * spec.chunk * spec.expert_hidden),
                   time=b.alloc(4 * spec.expert_hidden),  # the step's time embedding (host's)
                   x_t=b.alloc(4 * spec.chunk * spec.action_dim),
@@ -919,6 +924,84 @@ class Vision:
         backend.run(prog, args=arg_words(ra, {}))
         return backend.read(s, self.im.io["img"], 4 * nvis * self.im.spec.hidden) \
             .view(np.float32).reshape(nvis, self.im.spec.hidden)
+
+
+class Prefix:
+    """The host's composition of the prefix run's card inputs (embed_prefix's rows and the
+    attention's masks), written to the Image's areas: the prefix rows (the cameras'
+    connector rows and the language tokens' embedding rows, each sqrt(hidden)-scaled, then
+    the state's row through state_proj), their pads, kinds and positions, the RoPE rows
+    (lerobot's wavelength 10000 at the positions -- the padded rows repeat the last real
+    one's, as the reference's cumsum does), and the additive mask tiles the card's
+    attention adds to its scores (kernels/attention.py's Additive: -0 where the key counts,
+    -inf where not; a tile is MCOLS query rows x ATTN_BLOCK key entries + its pad word,
+    the query groups and key blocks in order). One batch item a compose (the policy's
+    batch runs compose each). The tiles' query rows past the row count are all -inf (never
+    queried); the keys past it are masked in every tile."""
+
+    def __init__(self, im: Image):
+        self.im = im
+
+    def compose(self, backend, W: dict, lang_tokens, lang_pad, state, images) -> tuple:
+        """The reference's embed_prefix inputs: `lang_tokens` [B, lang_len], `lang_pad`
+        [B, lang_len], `state` [B, state_dim], `images` the cameras' connector rows
+        [B, nvis, hidden] (Vision.encode's, unscaled; their masks all true -- the policy
+        never masks images). The card runs one sequence a compose, so the first batch
+        item's rows are written to the Image's prefix, rope and mask areas on `backend`
+        (slice 0). Returns (L, pad, att, pos) -- the row count, the pads, the kinds and
+        the positions (the reference's, and the kernel run's)."""
+        s, im, cfg = self.im.spec, self.im, self.im.cfg
+        f32 = np.float32
+        L = sum(x.shape[1] for x in images) + s.lang_len + 1
+        rows = np.zeros((L, s.hidden), f32)
+        pad = np.zeros(L, bool)
+        att = np.zeros(L, np.int64)
+        at = 0
+        for x in images:
+            n = x.shape[1]
+            rows[at:at + n] = x[0] * f32(np.sqrt(1.0 * s.hidden))
+            pad[at:at + n] = True
+            at += n
+        lang = W["vlm.model.text_model.embed_tokens.weight"][np.asarray(lang_tokens, np.int64)]
+        rows[at:at + s.lang_len] = lang[0] * f32(np.sqrt(1.0 * s.hidden))
+        pad[at:at + s.lang_len] = np.asarray(lang_pad, bool)[0]
+        att[at:at + s.lang_len] = 0
+        at += s.lang_len
+        rows[at] = linear(np.asarray(state, f32), W["state_proj.weight"],
+                          W["state_proj.bias"])[0]
+        pad[at] = True
+        att[at] = 1
+        pos = np.cumsum(pad.astype(np.int64)) - 1
+
+        # the RoPE rows (lerobot's apply_rope: the pairs (2i, 2i + d/2), wavelength 10000)
+        d2 = s.head // 2
+        timescale = ROPE_WAVELENGTH ** ((2.0 / s.head) * np.arange(d2, dtype=np.float64))
+        radians = pos.astype(np.float64)[:, None] / timescale[None, :]
+        rope = np.concatenate([np.cos(radians), np.sin(radians)], axis=1).astype(f32)
+
+        # the additive mask tiles: -0 where the key counts, -inf where not (Additive's).
+        # The area holds the query groups of MCOLS rows x the cache's key blocks of
+        # ATTN_BLOCK (tile (g, b) at mask + (g * nb + b) * MCOLS * (ATTN_BLOCK + 1)); the
+        # groups and blocks past the row count stay -inf (never queried, no keys).
+        m2 = make_att_2d_masks(pad[None], att[None])[0]          # [L, L] bool
+        mc, nb = cfg.MCOLS, -(-im.cap // ATTN_BLOCK)
+        ng = -(-im.rows // mc)
+        tiles = np.full((ng, nb, mc, ATTN_BLOCK + 1), np.float32(-np.inf), f32)
+        for g in range(-(-L // mc)):
+            for r in range(mc):
+                i = g * mc + r
+                if i < L:
+                    for b in range(nb):                      # the key block's own entries
+                        lo, hi = b * ATTN_BLOCK, min(L, (b + 1) * ATTN_BLOCK)
+                        if hi > lo:
+                            tiles[g, b, r, :hi - lo] = np.where(m2[i, lo:hi], -0.0,
+                                                                np.float32(-np.inf))
+        tiles[..., ATTN_BLOCK] = 0.0                     # (the tiles' pad word)
+
+        backend.write(0, im.io["prefix"], rows)
+        backend.write(0, im.io["rope"], rope)
+        backend.write(0, im.io["mask"], tiles.reshape(-1))
+        return L, pad, att, pos
 
 
 def apply_rope(x, positions, max_wavelength=ROPE_WAVELENGTH):
