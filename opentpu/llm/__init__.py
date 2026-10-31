@@ -16,12 +16,27 @@ MODELS = {"qwen3": "Qwen3-0.6B", "lfm2": "LFM2.5-230M", "qwen35": "Qwen3.5-0.8B"
           "qwen35-2b": "Qwen3.5-2B", "qwen35-4b": "Qwen3.5-4B", "gemma4": "gemma-4-E2B-it",
           "gemma4-e4b": "gemma-4-E4B-it", "lfm2-8b": "LFM2.5-8B-A1B",
           "qwen35-35b": "Qwen3.5-35B-A3B", "gemma4-26b": "gemma-4-26B-A4B-it",
-          "minicpmv-35b": "MiniCPM-V-4.7-35B-A3B"}
+          "minicpmv-35b": "MiniCPM-V-4.7-35B-A3B",
+          # the VLA policies live in the HF hub cache instead of models/ (an "hf:" value is
+          # a hub id, opentpu/llm/smolvla.py): the SmolVLA policy over its VLM
+          "smolvla-libero": "hf:bicmol/smolvla-libero",
+          "smolvlm2-500m": "hf:HuggingFaceTB/SmolVLM2-500M-Video-Instruct"}
 
 
 def model_dir(name) -> Path:
-    """A short name from MODELS (models/<dir> of the repository) or a checkpoint directory."""
-    return ROOT / "models" / MODELS[name] if name in MODELS else Path(name)
+    """A short name from MODELS (models/<dir> of the repository, or an "hf:" hub id's newest
+    cache snapshot), a direct "hf:" hub id, or a checkpoint directory."""
+    value = str(name)
+    if value.startswith("hf:"):
+        from .smolvla import hf_snapshot
+        return hf_snapshot(value[3:])
+    value = MODELS.get(name)
+    if name not in MODELS:
+        return Path(name)
+    if value.startswith("hf:"):
+        from .smolvla import hf_snapshot
+        return hf_snapshot(value[3:])
+    return ROOT / "models" / value
 
 
 def rope_parameters(c: dict, model_dir, types=("default",)) -> dict:
@@ -37,8 +52,11 @@ def rope_parameters(c: dict, model_dir, types=("default",)) -> dict:
 
 
 def load_spec(path):
-    """The Spec of a Hugging Face checkpoint directory, chosen by its config's model_type."""
-    t = json.loads((Path(path) / "config.json").read_text()).get("model_type")
+    """The Spec of a Hugging Face checkpoint directory, chosen by its config's model type:
+    an LM's `model_type`, or a lerobot policy's `type` (SmolVLA: the VLM by the policy
+    config's vlm_model_name, opentpu/llm/smolvla.py)."""
+    c = json.loads((Path(path) / "config.json").read_text())
+    t = c.get("model_type") or c.get("type")
     if t == "qwen3":
         from .qwen3 import Spec
     elif t in ("lfm2", "lfm2_moe"):
@@ -49,10 +67,12 @@ def load_spec(path):
         from .minicpmv import Spec
     elif t in ("gemma4", "gemma4_text"):
         from .gemma4 import Spec
+    elif t == "smolvla":
+        from .smolvla import Spec       # (the policy's Spec: vlm_model_name resolves the VLM)
     else:
         from .llama import MODEL_TYPES, spec_from_hf
         if t in MODEL_TYPES:
             return spec_from_hf(path)
-        raise ValueError(f"{path}: model type {t!r} is not supported (qwen3, lfm2, qwen3_5 and "
-                         f"their MoE variants, gemma4, minicpmv4_7, {', '.join(MODEL_TYPES)})")
+        raise ValueError(f"{path}: model type {t!r} is not supported (qwen3, lfm2, qwen3_5, "
+                         f"gemma4, minicpmv4_7, smolvla and {', '.join(MODEL_TYPES)})")
     return Spec.from_hf(path)
