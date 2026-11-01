@@ -1,0 +1,1 @@
+{"nodes": [{"id": "$graphify-root$_rtl_boards_ypcb_00338_otpu_fpga_top_ld_sv", "label": "otpu_fpga_top_ld.sv", "file_type": "code", "source_file": "rtl/boards/ypcb-00338/otpu_fpga_top_ld.sv", "source_location": "L1", "confidence_score": 1.0}], "edges": []}

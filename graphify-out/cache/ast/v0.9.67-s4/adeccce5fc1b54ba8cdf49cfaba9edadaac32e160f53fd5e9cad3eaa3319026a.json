@@ -1,0 +1,1 @@
+{"nodes": [{"id": "$graphify-root$_sim_verilator_otpu_ldc_model_sv", "label": "otpu_ldc_model.sv", "file_type": "code", "source_file": "sim/verilator/otpu_ldc_model.sv", "source_location": "L1", "confidence_score": 1.0}], "edges": []}

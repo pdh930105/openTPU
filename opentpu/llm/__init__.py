@@ -20,7 +20,10 @@ MODELS = {"qwen3": "Qwen3-0.6B", "lfm2": "LFM2.5-230M", "qwen35": "Qwen3.5-0.8B"
           # the VLA policies live in the HF hub cache instead of models/ (an "hf:" value is
           # a hub id, opentpu/llm/smolvla.py): the SmolVLA policy over its VLM
           "smolvla-libero": "hf:bicmol/smolvla-libero",
-          "smolvlm2-500m": "hf:HuggingFaceTB/SmolVLM2-500M-Video-Instruct"}
+          "smolvlm2-500m": "hf:HuggingFaceTB/SmolVLM2-500M-Video-Instruct",
+          # π0.5 (opentpu/llm/pi05.py): PaliGemma gemma_2b + the gemma_300m action expert
+          "pi05-libero": "hf:lerobot/pi05_libero_finetuned_v044",
+          "pi05-base": "hf:lerobot/pi05_base"}
 
 
 def model_dir(name) -> Path:
@@ -69,10 +72,12 @@ def load_spec(path):
         from .gemma4 import Spec
     elif t == "smolvla":
         from .smolvla import Spec       # (the policy's Spec: vlm_model_name resolves the VLM)
+    elif t == "pi05":
+        from .pi05 import Spec          # (the policy's Spec: the two Gemma variants)
     else:
         from .llama import MODEL_TYPES, spec_from_hf
         if t in MODEL_TYPES:
             return spec_from_hf(path)
         raise ValueError(f"{path}: model type {t!r} is not supported (qwen3, lfm2, qwen3_5, "
-                         f"gemma4, minicpmv4_7, smolvla and {', '.join(MODEL_TYPES)})")
+                         f"gemma4, minicpmv4_7, smolvla, pi05 and {', '.join(MODEL_TYPES)})")
     return Spec.from_hf(path)

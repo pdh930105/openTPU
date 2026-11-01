@@ -1,0 +1,5 @@
+- Prefers to examine existing references or implementations before building new features. Confidence: 0.9
+- Prefers to understand project structure (README, package.json, source files) when exploring a codebase. Confidence: 0.9
+- Prefers using filesystem exploration tools (read_file, glob, find/shell commands) to gather context. Confidence: 0.9
+- Communicates in Korean; prefers responses in Korean. Confidence: 0.85
+- Prefers Python environments managed with uv (uv sync with extras, uv.lock, .venv, uv run) rather than ad-hoc manually created venvs. Confidence: 0.85

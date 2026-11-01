@@ -81,6 +81,24 @@ def test_the_preprocessing_s_conventions(tiny):
                           u[0].astype(np.float32) / 255.0 * 2 - 1)
 
 
+def test_the_camera_s_patch_rows_are_the_reference_s_window_order(tiny):
+    """Policy.camera: a grid's raster order, each row its (c, kh, kw) window padded to the
+    card's K (the reference's `embeddings`' transpose -- the window order a patch conv
+    reads). The end-to-end test below is insensitive to a permutation (the flow dilutes
+    it), so the rows are checked directly."""
+    from opentpu.llm.smolvla import Policy, prepare_images
+    spec, vs, w, im, be, pol, ref = tiny
+    rng = np.random.default_rng(31)
+    x = rng.integers(0, 256, (1, 3, 6, 10), dtype=np.uint8)
+    P, size = pol.camera(x)
+    pre = prepare_images([x], (8, 8))[0]
+    hh, ww = size
+    correct = pre.reshape(3, hh, vs.patch, ww, vs.patch).transpose(1, 3, 0, 2, 4) \
+        .reshape(-1, 3 * vs.patch ** 2)
+    assert P.shape == (hh * ww, correct.shape[1])
+    assert np.array_equal(P, correct)
+
+
 def test_the_engine_s_action_queue(tiny):
     """PolicyEngine.select_action: lerobot's queue -- `n_action_steps` of a chunk's head an
     observation, the chunk re-run only when the queue empties. Four observations, two actions

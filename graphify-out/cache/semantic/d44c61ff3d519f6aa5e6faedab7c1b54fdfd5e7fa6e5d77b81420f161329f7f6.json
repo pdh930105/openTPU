@@ -1,0 +1,1 @@
+{"nodes": [{"id": "otpu_fp", "label": "Shared fp32 operators", "file_type": "concept", "source_file": "tools/tourney/components/otpu_fp.yaml", "source_location": "description", "source_url": null, "captured_at": null, "author": null, "contributor": null}], "edges": [], "hyperedges": []}

@@ -172,6 +172,10 @@ re-projections as `cross_kv`), the I/O areas as Tensors.
   runs the oracle, the plan and the tests.
 - `tools/smolvla_plan.py` — the placement's report against any target design (the
   stages' tables, the fit per uniform format, the padded widths with `--pads`).
+- `tools/smolvla_card.py` — the card side at the real checkpoint's sizes: the whole
+  pipeline on the ISA simulator (the tower a camera, the prefix's caches read back, the
+  flow's chunk) against the fp32 reference, and the lerobot oracle beside it
+  (`--no-hf` skips it). ~30 min, dominated by the tower's 1024-patch crops.
 - `tests/test_smolvla_plan.py` (+test_smolvla.py's 14) — 9 tests around a handmade policy
   over a handmade VLM: `load_spec`'s policy branch, `model_dir`'s `hf:` ids, canonical
   name/stage rules, the fused inventory equal to the kept headers' bytes (the truncation
@@ -260,11 +264,12 @@ drivers, lerobot's action queue -- `n_action_steps` of a chunk's head an observa
 chunk re-run when the queue empties, the cross layers' re-projection once a prefix length,
 the runs' counters and the wall time collected; the runs backend-agnostic -- `_run` takes
 the ISA simulator's `run(args)` or the board's `start` + `wait`, so the same programs run
-the card's way, bit for bit). What the card's run needs beyond the simulator: the board
-session (the image's DRAM load, the program area) and the real checkpoint's golden (the
-tiny handmade model is what the card side is checked against, as the other models'
-`tools/validate.py` chain).
+the card's way, bit for bit). The real checkpoint's card side is `tools/smolvla_card.py`
+(the whole pipeline at the deployment's sizes on the ISA simulator, each stage against the
+fp32 reference and the lerobot oracle beside it; the tiny handmade model stays what the
+unit tests check, as the other models' `tools/validate.py` chain). What a card session
+needs beyond the simulator: the board backend's image load and program area.
 
-Next: that board run and the real checkpoint's golden. π0.5 (PaliGemma + Gemma
+Next: that board run. π0.5 (PaliGemma + Gemma
 expert) and GR00T N1.6 (Cosmos + AdaLN DiT) follow the same order -- reference, oracle,
 registry, placement, kernels -- on the card sessions.

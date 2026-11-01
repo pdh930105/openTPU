@@ -1658,7 +1658,7 @@ class Policy:
         cameras' pixel arrays [1, c, h, w] (uint8 or fp32 [0, 1]). Returns the chunk
         [chunk, action_dim]."""
         s, be = self.im.spec, self.backend
-        imgs = [self.vision.encode(be, *self._camera(x))[None] for x in images]
+        imgs = [self.vision.encode(be, *self.camera(x))[None] for x in images]
         L, pad, att, pos = Prefix(self.im).compose(be, self.W, lang_tokens, lang_pad, state,
                                                   imgs)
         self.stack.run(be, L)
@@ -1669,13 +1669,14 @@ class Policy:
             noise = self.rng.standard_normal((s.chunk, s.action_dim)).astype(np.float32)
         return self.expert.sample(be, L, noise, steps)
 
-    def _camera(self, img) -> tuple:
-        """One camera's pixels (uint8 or fp32 [0, 1]) to the tower's patch rows (a square
-        grid's raster order, the window order) and its (h, w) in patches."""
+    def camera(self, img) -> tuple:
+        """One camera's pixels (uint8 or fp32 [0, 1]) to the tower's patch rows (a grid's
+        raster order, the window order (c, kh, kw) a row -- the reference's
+        `embeddings`' transpose) and its (h, w) in patches."""
         vs = self.im.vision
         x = prepare_images([img], self.resize)[0]
         hp, wp = x.shape[-2] // vs.patch, x.shape[-1] // vs.patch
-        P = x.reshape(3, hp, vs.patch, wp, vs.patch).transpose(0, 1, 3, 2, 4) \
+        P = x.reshape(3, hp, vs.patch, wp, vs.patch).transpose(1, 3, 0, 2, 4) \
             .reshape(-1, 3 * vs.patch ** 2)
         return P, (hp, wp)
 

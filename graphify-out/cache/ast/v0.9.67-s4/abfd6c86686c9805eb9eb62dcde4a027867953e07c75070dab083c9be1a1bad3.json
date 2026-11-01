@@ -1,0 +1,1 @@
+{"nodes": [{"id": "$graphify-root$_rtl_mem_otpu_tmem_sv", "label": "otpu_tmem.sv", "file_type": "code", "source_file": "rtl/mem/otpu_tmem.sv", "source_location": "L1", "confidence_score": 1.0}], "edges": []}

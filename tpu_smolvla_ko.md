@@ -121,9 +121,13 @@ SmolVLA는 lerobot의 vision-language-action 정책이다: SmolVLM2-500M VLM(Sig
 - 검증: 큐 의미론(4관측에 청크 2회, 첫 두 관측은 같은 청크의 머리), start+wait 백엔드에서
   시뮬레이터와 비트 단위 동일
 
-### 다음: 보드 런과 실체크포인트 골든
-- 보드 세션(이미지의 DRAM 적재, 프로그램 영역) 위의 정책 런, 실체크포인트의 장치 쪽
-  골든 검증 (`tools/validate.py` 체계)
+### 완료: 실체크포인트의 카드 쪽 골든
+- `tools/smolvla_card.py`: 실체크포인트를 ISA 시뮬레이터 위에서 파이프라인 전체로 돌려
+  스테이지마다 fp32 참조와 비교(카메라마다 타워, 되읽은 16층 캐시, 플로우의 청크),
+  lerobot 오라클도 옆에 둔다 (~30분, 타워의 1024패치 작물이 대부분)
+
+### 다음: 보드 세션
+- 보드 백엔드 위의 정책 런(이미지의 DRAM 적재, 프로그램 영역)
 
 ## 7. 검증과 테스트
 
@@ -144,6 +148,7 @@ SmolVLA는 lerobot의 vision-language-action 정책이다: SmolVLM2-500M VLM(Sig
 | 78315fc9 | 호스트 측 prefix 구성(Prefix.compose), 마스크 타일 |
 | 814c6dd8 | tpu_smolvla_ko.md: 전체 구조 요약 |
 | 1acc603b | 커널 2-4단계: 텍스트 스택, 익스퍼트 디노이즈와 Euler 루프, 전처리와 Policy 드라이버 |
+| 3c88a0bd | PolicyEngine: lerobot의 액션 큐, 보드의 start+wait 런 |
 
 그 뒤 π0.5 (PaliGemma + Gemma 익스퍼트)와 GR00T N1.6 (Cosmos + AdaLN DiT)이 같은 순서로
 온다 (참조 → 오라클 → 레지스트리 → 배치 → 이미지 → 커널).
