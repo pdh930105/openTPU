@@ -956,7 +956,6 @@ class Vision:
         write, run, read; one that runs words gets each program assembled once): P its patch
         rows [h w, 3 p^2] in the window order, size its (h, w) in patches (any grid; the
         policy's is a square). Returns the connector's rows [h w / scale^2, hidden]."""
-        from ..compiler import arg_words
         vs = self.vs
         h, w = size
         N = h * w
@@ -973,12 +972,12 @@ class Vision:
         backend.write(s, self.im.io["E"], e)
         for name, vals in runs:
             prog, ra = P_[name]
-            backend.run(prog, args=arg_words(ra, vals))
+            _run(backend, prog, ra, vals)
         x = backend.read(s, self.im.io["X"], 4 * N * vs.hidden).view(np.float32).reshape(N, vs.hidden)
         nvis = N // vs.scale ** 2
         backend.write(s, self.im.io["vis"], pixel_shuffle(x[None, :, :], vs.scale)[0])
         prog, ra = P_["project"]                      # (the shuffle's rows are in vis now)
-        backend.run(prog, args=arg_words(ra, {}))
+        _run(backend, prog, ra, {})
         return backend.read(s, self.im.io["img"], 4 * nvis * self.im.spec.hidden) \
             .view(np.float32).reshape(nvis, self.im.spec.hidden)
 
@@ -1099,6 +1098,22 @@ class Prefix:
         backend.write(0, im.io["srope"], rope_rows(P + np.arange(ch)))
         backend.write(0, im.io["qrope"], rope_rows(np.arange(ch)))
         return L, pad, att, pos
+
+
+# ---- the card's runs ------------------------------------------------------------------
+
+def _run(backend, prog, ra, vals):
+    """One program's run on any backend: with its run args (the ISA simulator's run) or the
+    board's start + wait (its run takes no args, its start them)."""
+    from ..compiler import arg_words
+    args = arg_words(ra, vals)
+    if any(args):
+        return backend.run(prog, args=args)
+    start = getattr(backend, "start", None)
+    if start is not None:
+        start(prog, args=args)
+        return backend.wait()
+    return backend.run(prog)
 
 
 # ---- the text stack's prefix run ------------------------------------------------------
@@ -1283,14 +1298,13 @@ class TextStack:
     def run(self, backend, L: int) -> None:
         """The prefix's rows through every layer on `backend` (one slice), the K/V caches
         filled as `Reference.prefix` fills them."""
-        from ..compiler import arg_words
         progs = self._prog.get(L)
         if progs is None:
             progs = self._prog[L] = self.programs(L)
         P, runs = progs
         for name, vals in runs:
             prog, ra = P[name]
-            backend.run(prog, args=arg_words(ra, vals))
+            _run(backend, prog, ra, vals)
 
 
 # ---- the expert's denoising -----------------------------------------------------------
@@ -1505,7 +1519,6 @@ class Expert:
 
     def prepare(self, backend, L: int) -> None:
         """The cross layers' re-projected K/V into their caches (once a prefix)."""
-        from ..compiler import arg_words
         progs = self._prep.get(L)
         if progs is None:
             v = self.descriptors()
@@ -1514,7 +1527,7 @@ class Expert:
                 b = cross_prep.trace(self.im.cfg, 0, {"v": v, "lw": self._layer(li), "L": L})
                 progs.append(([b.finish()], list(b.run_args)))
         for prog, ra in progs:
-            backend.run(prog, args=arg_words(ra, {}))
+            _run(backend, prog, ra, {})
 
     def programs(self, L: int):
         """({name: (programs, run_args)}, the runs in order): the suffix's embedding, the
@@ -1544,7 +1557,6 @@ class Expert:
     def denoise(self, backend, L: int, time) -> None:
         """One flow step's velocity (denoise_step): the time row, the suffix, every layer and
         the readout, which also takes x_t to x_t + dt * v."""
-        from ..compiler import arg_words
         progs = self._prog.get(L)
         if progs is None:
             progs = self._prog[L] = self.programs(L)
@@ -1552,7 +1564,7 @@ class Expert:
         self.write_time(backend, time)
         for name in runs:
             prog, ra = P[name]
-            backend.run(prog, args=arg_words(ra, {}))
+            _run(backend, prog, ra, {})
 
     def sample(self, backend, L: int, noise, steps: int | None = None) -> np.ndarray:
         """`sample_actions`: x_t from the noise at time 1 down to time 0 by `steps` Euler
@@ -1666,6 +1678,71 @@ class Policy:
         P = x.reshape(3, hp, vs.patch, wp, vs.patch).transpose(0, 1, 3, 2, 4) \
             .reshape(-1, 3 * vs.patch ** 2)
         return P, (hp, wp)
+
+
+class _Counting:
+    """A backend the engine's stats count: everything passes through, the runs' counters
+    collected (the ISA simulator's instructions, the card's cycles)."""
+
+    def __init__(self, backend):
+        self.be, self.stats = backend, []
+
+    def __getattr__(self, k):
+        return getattr(self.be, k)
+
+    def run(self, programs, args=None):
+        st = self.be.run(programs, args=args)
+        self.stats.append(st)
+        return st
+
+    def wait(self):
+        st = self.be.wait()
+        self.stats.append(st)
+        return st
+
+
+class PolicyEngine:
+    """The policy's engine on a backend (the ISA simulator's or the board's): the image, the
+    backend and the policy's drivers, the action queue and the runs' counters. The queue is
+    lerobot's select_action: `n_action_steps` of a chunk's head an observation (the bicmol
+    policy's is its chunk_size, so an observation a chunk), the chunk re-run when the queue
+    empties. The programs compile once -- the drivers cache them by the prefix's length and
+    the crops' patch count, both fixed by the deployment (the resize target and the
+    language's padding)."""
+
+    def __init__(self, im: Image, backend, W: dict, resize: tuple = (512, 512),
+                 n_action_steps: int | None = None, seed: int = 0):
+        s = im.spec
+        n = s.chunk if n_action_steps is None else n_action_steps
+        if not 0 < n <= s.chunk:
+            raise ValueError(f"n_action_steps {n}: 1 .. chunk_size {s.chunk}")
+        self.im, self.be, self.W = im, backend, W
+        self.n, self.counting = n, _Counting(backend)
+        self.policy = Policy(im, self.counting, W, resize=resize, seed=seed)
+        self.queue: list = []
+        self.runs: list = []                  # (the programs a chunk's runs ran)
+        self.seconds = 0.0
+
+    def select_action(self, lang_tokens, lang_pad, state, images) -> np.ndarray:
+        """One action of the observation (lerobot's select_action): the queue's head, the
+        policy's runs (a whole chunk) when it is empty. Returns [action_dim]."""
+        if not self.queue:
+            self.queue = list(self._chunk(lang_tokens, lang_pad, state, images)[:self.n])
+        return self.queue.pop(0)
+
+    def predict_action_chunk(self, lang_tokens, lang_pad, state, images) -> np.ndarray:
+        """The whole chunk (lerobot's predict_action_chunk), the queue refilled."""
+        self.queue = list(self._chunk(lang_tokens, lang_pad, state, images))
+        return np.asarray(self.queue)
+
+    def _chunk(self, lang_tokens, lang_pad, state, images):
+        """The policy's chunk, its runs counted (the engine's stats)."""
+        import time
+        t, before = time.time(), len(self.counting.stats)
+        out = self.policy.actions(lang_tokens, lang_pad, state, images)
+        self.seconds += time.time() - t
+        self.runs.append(len(self.counting.stats) - before)
+        return out
 
 
 def apply_rope(x, positions, max_wavelength=ROPE_WAVELENGTH):

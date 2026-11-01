@@ -112,20 +112,29 @@ SmolVLA는 lerobot의 vision-language-action 정책이다: SmolVLM2-500M VLM(Sig
 - 검증: tiny 전체 파이프라인(타워→connector→prefix→텍스트 스택→익스퍼트→8스텝)이
   `Reference.sample_actions`와 행마다 **코사인 ≥ 0.999** (상대오차 1%), 전처리 규칙 테스트
 
-### 다음: 엔진 통합
-- 보드 백엔드 위의 정책 루프 (lerobot의 `select_action`처럼 액션 큐의 `n_action_steps`),
-  엔진/채팅 경로의 검증 통합
+### 완료: 엔진 통합
+- `PolicyEngine`: 이미지·백엔드·드라이버 소유, lerobot의 액션 큐(`n_action_steps`만큼의
+  청크 머리를 관측마다, 큐가 비면 청크 재실행 -- bicmol은 50=청크 전체), 크로스 재투영은
+  접두부 길이마다 한 번, 런 카운터와 벽시계 수집
+- 런은 백엔드 무관(`_run`: 시뮬레이터의 `run(args)`든 보드의 `start`+`wait`든) -- 보드
+  방식으로도 같은 비트
+- 검증: 큐 의미론(4관측에 청크 2회, 첫 두 관측은 같은 청크의 머리), start+wait 백엔드에서
+  시뮬레이터와 비트 단위 동일
+
+### 다음: 보드 런과 실체크포인트 골든
+- 보드 세션(이미지의 DRAM 적재, 프로그램 영역) 위의 정책 런, 실체크포인트의 장치 쪽
+  골든 검증 (`tools/validate.py` 체계)
 
 ## 7. 검증과 테스트
 
 - 오라클: `HF_HUB_OFFLINE=1 .venv/bin/python tools/smolvla_hf.py` -- ALL PASS (52 checks)
-- 테스트 41개 (녹색): 참조 14 + 계획 9 + 이미지 5 + 타워 4 + prefix 2 + 텍스트 2 + 익스퍼트 3
-  + 정책 2 (`tests/test_smolvla{,_plan,_image,_tower,_prefix,_text,_expert,_policy}.py`) --
+- 테스트 43개 (녹색): 참조 14 + 계획 9 + 이미지 5 + 타워 4 + prefix 2 + 텍스트 2 + 익스퍼트 3
+  + 정책 4 (`tests/test_smolvla{,_plan,_image,_tower,_prefix,_text,_expert,_policy}.py`) --
   체크포인트 없이 handmade tiny 모델로, 실체크포인트 검증은 오라클이 담당
 - 규칙: 장치 측은 양자화된 W+A 골든과 대조 (기존 모델들의 `tools/validate.py` 체계),
   fp32 참조와의 거리는 양자화 비용
 
-## 8. 커밋 흐름 (2026-10-31)
+## 8. 커밋 흐름 (2026-10-31 -- 11-01)
 
 | 커밋 | 내용 |
 |---|---|
@@ -133,6 +142,8 @@ SmolVLA는 lerobot의 vision-language-action 정책이다: SmolVLM2-500M VLM(Sig
 | 153c166e | uv 환경 (`uv sync --extra smolvla`, uv.lock) |
 | e29673ef | DRAM 이미지(Image), 융합 가중치(load_weights), 타워+connector 커널 |
 | 78315fc9 | 호스트 측 prefix 구성(Prefix.compose), 마스크 타일 |
+| 814c6dd8 | tpu_smolvla_ko.md: 전체 구조 요약 |
+| 1acc603b | 커널 2-4단계: 텍스트 스택, 익스퍼트 디노이즈와 Euler 루프, 전처리와 Policy 드라이버 |
 
 그 뒤 π0.5 (PaliGemma + Gemma 익스퍼트)와 GR00T N1.6 (Cosmos + AdaLN DiT)이 같은 순서로
 온다 (참조 → 오라클 → 레지스트리 → 배치 → 이미지 → 커널).

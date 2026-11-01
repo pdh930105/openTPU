@@ -194,11 +194,15 @@ re-projections as `cross_kv`), the I/O areas as Tensors.
   full 8-step chunk (cosine >= 0.999) against `Reference.denoise_step` / `sample_actions` on
   the ISA simulator, and the real-sized expert's 18 programs plus its 8 cross layers tracing
   for the card (a 50-row chunk).
-- `tests/test_smolvla_policy.py` — 2: `Policy.actions` -- one observation (a uint8 non-square
+- `tests/test_smolvla_policy.py` — 4: `Policy.actions` -- one observation (a uint8 non-square
   crop and a square fp32 camera, the host's resize_with_pad and [-1, 1]) through the whole
   card pipeline (tower, connector, prefix, text stack, expert, the 8 Euler steps) vs
-  `Reference.sample_actions` (cosine >= 0.999 a row), and the preprocessing's conventions
-  (the left/top padding, the uint8 scale).
+  `Reference.sample_actions` (cosine >= 0.999 a row), the preprocessing's conventions (the
+  left/top padding, the uint8 scale), and `PolicyEngine`: lerobot's action queue
+  (`n_action_steps` of a chunk's head an observation, the chunk re-run when the queue
+  empties, the cross layers' re-projection once a prefix -- the runs counted), and the
+  board's way (a start+wait backend: every program started, the actions the simulator's,
+  bit for bit).
 - the oracle's ALL PASS above.
 
 ## 7. What remains from here
@@ -251,8 +255,16 @@ the cross layers' re-projection once a prefix length; tests/test_smolvla_policy.
 whole tiny pipeline vs `Reference.sample_actions` at cosine >= 0.999, the oracle's own
 preprocessing checks). The language tokens, their pads and the state are the lerobot
 processor pipeline's (tokenizer, the state's normalization) -- what the model's math reads.
+**Done: the engine integration** (`PolicyEngine`: the image, the backend and the policy's
+drivers, lerobot's action queue -- `n_action_steps` of a chunk's head an observation, the
+chunk re-run when the queue empties, the cross layers' re-projection once a prefix length,
+the runs' counters and the wall time collected; the runs backend-agnostic -- `_run` takes
+the ISA simulator's `run(args)` or the board's `start` + `wait`, so the same programs run
+the card's way, bit for bit). What the card's run needs beyond the simulator: the board
+session (the image's DRAM load, the program area) and the real checkpoint's golden (the
+tiny handmade model is what the card side is checked against, as the other models'
+`tools/validate.py` chain).
 
-Next: the engine/chat integration (a policy loop over the board's backend, the action
-queue's `n_action_steps` as lerobot's `select_action` does). π0.5 (PaliGemma + Gemma
+Next: that board run and the real checkpoint's golden. π0.5 (PaliGemma + Gemma
 expert) and GR00T N1.6 (Cosmos + AdaLN DiT) follow the same order -- reference, oracle,
 registry, placement, kernels -- on the card sessions.

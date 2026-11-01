@@ -180,11 +180,14 @@ dict를 만든다(`Reference.from_hf`의 규칙, 정책 사본이 hub 위를 덮
   (행마다 코사인 >= 0.999)와 8스텝 전체 청크(코사인 >= 0.999)를 `Reference.denoise_step`
   / `sample_actions`와 비교, 50행 청크의 실사이즈 익스퍼트 18개 프로그램과 크로스 8층
   fit.
-- `tests/test_smolvla_policy.py` -- 2개: `Policy.actions` -- 한 관측(uint8 비정사각
+- `tests/test_smolvla_policy.py` -- 4개: `Policy.actions` -- 한 관측(uint8 비정사각
   크롭과 정사각 fp32 카메라, 호스트의 resize_with_pad와 [-1,1])을 카드 파이프라인 전체
   (타워, connector, 접두부, 텍스트 스택, 익스퍼트, 8 Euler 스텝) 통과시켜
   `Reference.sample_actions`와 비교(행마다 코사인 >= 0.999), 전처리 규칙(좌·상 패딩,
-  uint8 스케일).
+  uint8 스케일), 그리고 `PolicyEngine`: lerobot의 액션 큐(관측마다 청크 머리의
+  `n_action_steps`, 큐가 비면 청크 재실행, 크로스 재투영은 접두부마다 한 번 -- 런 수
+  계산), 보드 방식(start+wait 백엔드: 프로그램 전체 start, 동작은 시뮬레이터의 것과
+  비트 단위 동일).
 - 위의 오라클 ALL PASS.
 
 ## 7. 여기서 남은 것
@@ -229,7 +232,12 @@ tiny 청크는 참조와 코사인 >= 0.999. **완료: 호스트의 전처리와
 스텝들을 돌려 청크를 낸다; tests/test_smolvla_policy.py: tiny 전체 파이프라인이
 `Reference.sample_actions`와 코사인 >= 0.999, 오라클의 전처리 체크들). 언어 토큰과 그
 패드, state는 lerobot 프로세서 파이프라인(토크나이저, state 정규화)의 것 -- 모델의
-수학이 읽는 것.
+수학이 읽는 것. **완료: 엔진 통합** (`PolicyEngine`: 이미지, 백엔드, 정책의 드라이버들,
+lerobot의 액션 큐 -- 관측마다 청크 머리의 `n_action_steps`, 큐가 비면 청크 재실행, 크로스
+재투영은 접두부 길이마다 한 번, 런의 카운터와 벽시계 수집; 런은 백엔드 무관 -- `_run`이
+시뮬레이터의 `run(args)`든 보드의 `start`+`wait`든 돌려 같은 프로그램이 카드 방식으로,
+비트 단위로). 시뮬레이터 너머의 카드 런에 필요한 것: 보드 세션(이미지의 DRAM 적재,
+프로그램 영역)과 실체크포인트의 골든(카드 쪽 검증은 다른 모델들의 `tools/validate.py`
+체계처럼 handmade tiny 모델이 담당).
 
-다음: 엔진 통합(보드 백엔드 위의 정책 루프, lerobot의 `select_action`처럼 액션 큐의
-`n_action_steps`). π0.5와 GR00T N1.6은 같은 순서로 온다.
+다음: 그 보드 런과 실체크포인트의 골든. π0.5와 GR00T N1.6은 같은 순서로 온다.
