@@ -6,7 +6,9 @@ the prefix's embeddings, shapes and pads; the prefix's post-RoPE K/V cache per l
 one denoising step's velocity (self and cross layers both); and a whole `sample_actions`
 through the flow's ten Euler steps. The vision stage gets its own: the SigLIP tower
 (full, masked and non-square grids), the connector and `embed_image`, then the whole
-policy again with two cameras. Reports the relative error of every stage and fails
+policy again with two cameras. The host's preprocessing too: `resize_with_pad` (a
+crop, a square, a wide and a tall one) and `prepare_images`' [-1, 1] scale against
+lerobot's torch. Reports the relative error of every stage and fails
 the run on one above tolerance.
 
     uv sync --extra smolvla
@@ -25,7 +27,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from opentpu.llm.smolvla import (Reference, Spec, VisionReference, VisionSpec,  # noqa: E402
-                                 euler, time_embedding)
+                                 euler, prepare_images, resize_with_pad, time_embedding)
 
 HUB = Path.home() / ".cache" / "huggingface" / "hub"
 # the newest snapshot of each; the model_id the checkpoint names and the paired VLM
@@ -142,6 +144,18 @@ def main() -> int:
     vref = VisionReference.from_hf(POLICY_DIR, VLM_DIR)
     vlm_model = oracle.vlm_with_expert.get_vlm_model()
     tower, connector = vlm_model.vision_model, vlm_model.connector
+
+    # -- the host's preprocessing (resize_with_pad, the [-1, 1] scale) ---------
+    from lerobot.policies.common.vla_utils import resize_with_pad as torch_rwp
+    for h, w in ((300, 400), (512, 512), (240, 640), (512, 256)):
+        x = rng.uniform(0.0, 1.0, (B, 3, h, w)).astype(np.float32)
+        t = torch_rwp(torch.as_tensor(x), 512, 512, pad_value=0.0).numpy()
+        n = np.stack([resize_with_pad(x[i], 512, 512) for i in range(B)])
+        ok &= check(f"resize_with_pad ({h}x{w})", n, t, 1e-6)
+    pv0 = rng.uniform(0.0, 1.0, (B, 3, 300, 400)).astype(np.float32)
+    ok &= check("prepare_images", np.stack(prepare_images(list(pv0), (512, 512))),
+                torch_rwp(torch.as_tensor(pv0), 512, 512, pad_value=0.0).numpy() * 2 - 1,
+                1e-6)
 
     # the policy's own inputs: pixel_values resized+padded to 512x512 (a square), [-1, 1]
     pv = torch.as_tensor(rng.uniform(-1.0, 1.0, (B, 3, 512, 512)), dtype=torch.float32)

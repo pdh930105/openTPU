@@ -73,10 +73,15 @@ from types import SimpleNamespace
 import numpy as np
 
 from .. import fp32 as F
+from .. import language as ol
 from .. import quant as Q
-from ..compiler import Affine, KVDesc, QTensor, Tensor as DevTensor, k_scale_bytes
+from ..compiler import Affine, QTensor, Tensor as DevTensor, k_scale_bytes
 from ..isasim import Config
-from .qwen3 import _Bump, ATTN_BLOCK
+from ..kernels.attention import Additive, Blocks, _attend_heads
+from ..kernels.lib import silu as _silu        # (the reference's numpy silu is below)
+from ..kernels.mlp import swiglu_down
+from ..kernels.vit import VitKV, row_groups, vit_append
+from .qwen3 import ATTN_BLOCK, ATTN_DEPTH, _Bump, _padded, _rope_rows_padded
 
 BIG_NEG = np.float32(-2.3819763e38)       # lerobot's OPENPI_ATTENTION_MASK_VALUE (Gemma's big_neg)
 ROPE_WAVELENGTH = np.float32(10_000.0)    # lerobot's apply_rope `max_wavelength`, not rope_theta
@@ -186,6 +191,12 @@ class Spec:
         """lerobot's get_model_layers: an expert layer every `multiple_of` of the used VLM
         layers, named by the layer's index / multiple_of."""
         return self.layers // self.expert_layers
+
+    def self_attends(self, li: int) -> bool:
+        """Does expert layer i self-attend (the reference's rule: without "cross" always, else
+        every `self_attn_every_n` layers)? The others cross-attend the prefix's cache."""
+        cross = "cross" in self.attention_mode
+        return (not cross) or (self.self_attn_every_n > 0 and li % self.self_attn_every_n == 0)
 
     @staticmethod
     def from_hf(policy_dir, vlm_dir=None) -> "Spec":
@@ -568,12 +579,13 @@ class Image:
     whole S * D chunks (the plan's paddings: the text's 960 -> 1024, the expert's 720 ->
     768, its cross layers' 320 -> 384), the norms and biases fp32 verbatim. After the
     weights, the policy's areas: the text stack's K/V cache (`cap` tokens of the prefix's;
-    the expert's cross layers read it re-projected, its self layers attend it with the
-    step's own K/V in the tower-style scratch), the tower's crop work areas (the host's
-    patch rows P and position rows E, the residual X, the heads' Q and the outputs O, the
-    KV scratch), the connector's shuffled rows and output, the prefix embeddings and mask
-    rows (the host's), the chunk's rows, the step's time embedding and the flow's x and
-    actions.
+    the expert's self layers append the chunk's own rows after them, its cross layers read
+    them re-projected -- and the prefix's K/V again in fp32, `xk`/`xv`, the re-projection's
+    operands), the tower's crop work areas (the host's patch rows P and position rows E, the
+    residual X, the heads' Q and the outputs O, the KV scratch), the connector's shuffled
+    rows and output, the prefix's rows (padded to the projections' K), its RoPE rows and the
+    additive mask tiles (the host's), the expert's suffix and cross mask tiles and its
+    RoPE rows, the chunk's rows, the step's time embedding and the flow's x and actions.
 
     The hub VLM's text layers beyond `num_vlm_layers` are dropped (the policy truncates to
     them: the Placement's rule). The embedding table and the lm_head are placed like any
@@ -594,6 +606,13 @@ class Image:
         self.wformat, self.vision, self.W = wformat, vision, W
         D, chunk = cfg.D, cfg.S * cfg.D
         self.dp = -(-spec.head // D) * D              # the padded head width (64 -> 128)
+        # the residual rows are the projections' K, padded to whole chunks (the QACT needs D
+        # blocks): the prefix's 960 -> 1024, the expert's 720 -> 768, the actions' 32 -> 128
+        self.hp = spec.hidden + (-spec.hidden) % chunk
+        self.he = spec.expert_hidden + (-spec.expert_hidden) % chunk
+        self.ha = spec.action_dim + (-spec.action_dim) % chunk
+        # the expert's cross layers (the ones that re-project the prefix's cache)
+        self.cross_layers = [i for i in range(spec.layers) if not spec.self_attends(i)]
         self.npatch, self.nvis = npatch, (npatch // vision.scale ** 2 if vision else 0)
         self.kp = (vision.channels * vision.patch * vision.patch if vision is None else
                    vision.channels * vision.patch * vision.patch +
@@ -621,14 +640,16 @@ class Image:
             self.at[name] = addrs
         self.weights_end = b.next
         # the text stack's K/V cache (KVDesc's layout; the expert's cross layers re-project
-        # it, its self layers attend it with the step's own rows in the scratch)
+        # it, its self layers attend it with the step's own rows in the scratch). V^T is
+        # untiled (VitKV: rows `cap` tokens wide): the prefix kernel appends a mask group's
+        # rows at a loop-dependent token, which a tiled V^T refuses.
         self.kv, ksb = [], k_scale_bytes(self.dp, D)
         for _ in range(spec.layers):
             heads = {}
             for h in range(spec.kv_heads):
                 heads[h] = {"k": b.alloc(cap * self.dp), "ks": b.alloc(cap * ksb),
                             "vt": b.alloc(self.dp * cap), "vs": b.alloc(4 * cap)}
-            self.kv.append(KVDesc(heads, cap, self.dp, D, cfg.S, 0, dv=spec.head))
+            self.kv.append(VitKV(heads, cap, self.dp, D, cfg.S, 0, dv=spec.head))
         self.kv_bytes = b.next - self.weights_end
         # the policy's areas (the kernels' contract; the host writes the fp32 inputs)
         io = {}
@@ -647,18 +668,35 @@ class Image:
                 kvh[h] = {"k": b.alloc(npatch * self.dp), "ks": b.alloc(npatch * ksb),
                           "vt": b.alloc(self.dp * npatch), "vs": b.alloc(4 * npatch)}
             io["kv_tower"] = kvh
-        io.update(prefix=b.alloc(4 * rows * spec.hidden),  # the host's prefix embeddings
+        io.update(prefix=b.alloc(4 * rows * self.hp),      # the host's prefix rows (padded)
                   rope=b.alloc(4 * rows * spec.head),      # their RoPE rows (cos, sin)
                   # the prefix's additive mask tiles (kernels/attention.py's Additive):
                   # the query groups of MCOLS rows x the key blocks of ATTN_BLOCK, a tile
                   # MCOLS x (ATTN_BLOCK + 1) (its row stride's pad word)
                   mask=b.alloc((-(-rows // cfg.MCOLS) * -(-cap // ATTN_BLOCK)
                                 * cfg.MCOLS * (ATTN_BLOCK + 1) * 4)),
-                  chunk=b.alloc(4 * spec.chunk * spec.expert_hidden),
-                  time=b.alloc(4 * spec.expert_hidden),  # the step's time embedding (host's)
-                  x_t=b.alloc(4 * spec.chunk * spec.action_dim),
+                  # the expert's additive mask tiles: the suffix's rows (the prefix's pads and
+                  # the suffix's causal rows; groups of MCOLS x the key blocks over the cache's
+                  # prefix + chunk rows) and the cross layers' prefix-only one (one tile a
+                  # block, its MCOLS rows all the prefix's pads)
+                  smask=b.alloc((-(-spec.chunk // cfg.MCOLS) * -(-cap // ATTN_BLOCK)
+                                 * cfg.MCOLS * (ATTN_BLOCK + 1) * 4)),
+                  cmask=b.alloc((-(-cap // ATTN_BLOCK) * cfg.MCOLS * (ATTN_BLOCK + 1) * 4)),
+                  # the suffix's RoPE rows (positions P + r for K and the self layers' q, 0..chunk-1
+                  # for the cross layers' q) and the expert's rows and actions
+                  srope=b.alloc(4 * spec.chunk * spec.head),
+                  qrope=b.alloc(4 * spec.chunk * spec.head),
+                  chunk=b.alloc(4 * spec.chunk * self.he),
+                  time=b.alloc(4 * self.he),             # the step's time embedding (host's)
+                  x_t=b.alloc(4 * spec.chunk * self.ha),
                   act=b.alloc(4 * spec.chunk * spec.action_dim))
         self.io, self.rows = io, rows
+        # the prefix's K/V for the expert's cross layers, fp32 as the prefix's pass computed
+        # them (the re-projection's input: the card cannot read the int8 cache as an operand)
+        self.xk, self.xv = {}, {}
+        for i in self.cross_layers:
+            self.xk[i] = b.alloc(4 * rows * spec.kv_heads * spec.head)
+            self.xv[i] = b.alloc(4 * rows * spec.kv_heads * spec.head)
         self.nbytes = b.next
         if self.nbytes > cfg.DRAM_BYTES:
             raise MemoryError(f"the policy's image needs {self.nbytes / 2**20:.0f} MiB, "
@@ -747,23 +785,39 @@ class Image:
 
         def text_layer(li):
             ns = stack(f"vlm.model.text_model.layers.{li}.", "text")
-            ns.kv = self.kv[li]
+            ns.kv, ns.kvs = self.kv[li], [self.kv[li]]    # (qwen3's op layouts: one cache)
+            ns.qn = ns.kn = None                          # (SmolVLM's stack has no q/k norm)
+            if li in self.xk:                             # (the expert's cross layer's input)
+                nk = self.spec.kv_heads * self.spec.head
+                ns.xk = _tdesc(self.xk[li], (self.rows, nk))
+                ns.xv = _tdesc(self.xv[li], (self.rows, nk))
             return ns
 
-        def expert_layer(e):
+        def expert_layer(e, li=None):
             ns = stack(f"vlm_with_expert.lm_expert.layers.{e}.", "expert")
             ns.norm = t("vlm_with_expert.lm_expert.norm.weight")
-            i = e * self.spec.multiple_of
-            if self.spec.self_attn_every_n and i % self.spec.self_attn_every_n:
+            i = e * self.spec.multiple_of if li is None else li
+            ns.kv, ns.kvs = self.kv[i], [self.kv[i]]      # (the VLM layer's cache it reads)
+            if not self.spec.self_attends(i):
                 p = f"vlm_with_expert.lm_expert.layers.{e}.self_attn."
                 ns.cross_kv = (q(p + "k_proj.weight"), q(p + "v_proj.weight"))
+                ns.xk = _tdesc(self.xk[i], (self.rows, self.spec.kv_heads * self.spec.head))
+                ns.xv = _tdesc(self.xv[i], (self.rows, self.spec.kv_heads * self.spec.head))
             return ns
 
-        io = {k: _tdesc(v, ((self.rows if k in ("prefix", "mask") else
-                             self.spec.chunk if k in ("chunk", "x_t", "act") else
-                             self.spec.expert_hidden), self.spec.hidden if k == "prefix" else
-                            self.spec.expert_hidden if k in ("chunk", "time") else
-                            self.spec.action_dim))
+        s, mc = self.spec, self.cfg.MCOLS
+        ng, nb = -(-self.rows // mc), -(-self.cap // ATTN_BLOCK)
+        sg = -(-s.chunk // mc)
+        # the mask tiles as their rows: (group, block) x the group's rows, each ATTN_BLOCK
+        # entries + its pad word
+        shapes = {"prefix": (self.rows, self.hp), "rope": (self.rows, s.head),
+                  "mask": (ng * nb * mc, ATTN_BLOCK + 1),
+                  "smask": (sg * nb * mc, ATTN_BLOCK + 1),
+                  "cmask": (nb * mc, ATTN_BLOCK + 1),
+                  "srope": (s.chunk, s.head), "qrope": (s.chunk, s.head),
+                  "chunk": (s.chunk, self.he), "time": (self.he,),
+                  "x_t": (s.chunk, self.ha), "act": (s.chunk, s.action_dim)}
+        io = {k: _tdesc(v, shapes.get(k, (self.rows, self.spec.hidden)))
               for k, v in self.io.items() if k != "kv_tower"}
         return SimpleNamespace(q=q, t=t, text_layer=text_layer, expert_layer=expert_layer,
                                spec=self.spec, cfg=self.cfg, io=io, kv=self.kv)
@@ -793,6 +847,9 @@ class Vision:
     def __init__(self, im: Image):
         if im.vision is None:
             raise ValueError("the image has no vision side (Spec.image's vision)")
+        if im.npatch % im.cfg.D:
+            raise ValueError(f"the tower's crop area holds {im.npatch} patches: its KV "
+                             f"scratch's V^T row stride (the MM's rs) must be a whole D block")
         self.im, self.vs = im, im.vision
         F = self.vs.intermediate
         chunk = 256 if F % 256 == 0 else F      # the MLP's F chunk (3072: 12 of 256)
@@ -937,7 +994,12 @@ class Prefix:
     -inf where not; a tile is MCOLS query rows x ATTN_BLOCK key entries + its pad word,
     the query groups and key blocks in order). One batch item a compose (the policy's
     batch runs compose each). The tiles' query rows past the row count are all -inf (never
-    queried); the keys past it are masked in every tile."""
+    queried); the keys past it are masked in every tile.
+
+    The expert's inputs come with them: the suffix's mask tiles (its chunk rows see the
+    prefix's pads and the chunk's causal rows) and the cross layers' prefix-only ones, and
+    the suffix's RoPE rows -- the positions after the prefix's (P + r) for the self layers
+    and 0 .. chunk-1, the prefix's re-zeroing, for the cross layers' queries."""
 
     def __init__(self, im: Image):
         self.im = im
@@ -953,22 +1015,23 @@ class Prefix:
         s, im, cfg = self.im.spec, self.im, self.im.cfg
         f32 = np.float32
         L = sum(x.shape[1] for x in images) + s.lang_len + 1
-        rows = np.zeros((L, s.hidden), f32)
+        # the card's rows are the projections' K: hidden padded to whole chunks (zero beyond)
+        rows = np.zeros((L, im.hp), f32)
         pad = np.zeros(L, bool)
         att = np.zeros(L, np.int64)
         at = 0
         for x in images:
             n = x.shape[1]
-            rows[at:at + n] = x[0] * f32(np.sqrt(1.0 * s.hidden))
+            rows[at:at + n, :s.hidden] = x[0] * f32(np.sqrt(1.0 * s.hidden))
             pad[at:at + n] = True
             at += n
         lang = W["vlm.model.text_model.embed_tokens.weight"][np.asarray(lang_tokens, np.int64)]
-        rows[at:at + s.lang_len] = lang[0] * f32(np.sqrt(1.0 * s.hidden))
+        rows[at:at + s.lang_len, :s.hidden] = lang[0] * f32(np.sqrt(1.0 * s.hidden))
         pad[at:at + s.lang_len] = np.asarray(lang_pad, bool)[0]
         att[at:at + s.lang_len] = 0
         at += s.lang_len
-        rows[at] = linear(np.asarray(state, f32), W["state_proj.weight"],
-                          W["state_proj.bias"])[0]
+        rows[at, :s.hidden] = linear(np.asarray(state, f32), W["state_proj.weight"],
+                                     W["state_proj.bias"])[0]
         pad[at] = True
         att[at] = 1
         pos = np.cumsum(pad.astype(np.int64)) - 1
@@ -976,8 +1039,12 @@ class Prefix:
         # the RoPE rows (lerobot's apply_rope: the pairs (2i, 2i + d/2), wavelength 10000)
         d2 = s.head // 2
         timescale = ROPE_WAVELENGTH ** ((2.0 / s.head) * np.arange(d2, dtype=np.float64))
-        radians = pos.astype(np.float64)[:, None] / timescale[None, :]
-        rope = np.concatenate([np.cos(radians), np.sin(radians)], axis=1).astype(f32)
+
+        def rope_rows(positions):
+            rad = np.asarray(positions, np.float64)[:, None] / timescale[None, :]
+            return np.concatenate([np.cos(rad), np.sin(rad)], axis=1).astype(f32)
+
+        rope = rope_rows(pos)
 
         # the additive mask tiles: -0 where the key counts, -inf where not (Additive's).
         # The area holds the query groups of MCOLS rows x the cache's key blocks of
@@ -998,10 +1065,607 @@ class Prefix:
                                                                 np.float32(-np.inf))
         tiles[..., ATTN_BLOCK] = 0.0                     # (the tiles' pad word)
 
+        # the expert's masks: the suffix's rows see the prefix's pads and the chunk's rows up
+        # to their own (causal), the cross layers' only the prefix's pads. The suffix's RoPE
+        # rows are at the positions after the prefix's (P + r, the reference's
+        # `prefix_offsets + cumsum - 1`), the cross layers' q at 0 .. chunk-1.
+        P, ch = int(pad.sum()), s.chunk
+        keep = np.zeros((ch, L + ch), bool)
+        keep[:, :L] = pad[None, :]
+        keep[:, L:] = np.arange(ch)[None, :] <= np.arange(ch)[:, None]
+        sm = np.full((sg := -(-ch // mc), nb, mc, ATTN_BLOCK + 1), np.float32(-np.inf), f32)
+        for g in range(sg):
+            for i in range(mc):
+                r = g * mc + i
+                if r < ch:
+                    for b in range(nb):
+                        lo, hi = b * ATTN_BLOCK, min(L + ch, (b + 1) * ATTN_BLOCK)
+                        if hi > lo:
+                            sm[g, b, i, :hi - lo] = np.where(keep[r, lo:hi], -0.0,
+                                                             np.float32(-np.inf))
+        sm[..., ATTN_BLOCK] = 0.0
+        cm = np.full((nb, mc, ATTN_BLOCK + 1), np.float32(-np.inf), f32)
+        for b in range(nb):
+            lo, hi = b * ATTN_BLOCK, min(L, (b + 1) * ATTN_BLOCK)
+            if hi > lo:
+                cm[b, :, :hi - lo] = np.where(pad[lo:hi], -0.0, np.float32(-np.inf))
+        cm[..., ATTN_BLOCK] = 0.0
+
         backend.write(0, im.io["prefix"], rows)
         backend.write(0, im.io["rope"], rope)
         backend.write(0, im.io["mask"], tiles.reshape(-1))
+        backend.write(0, im.io["smask"], sm.reshape(-1))
+        backend.write(0, im.io["cmask"], cm.reshape(-1))
+        backend.write(0, im.io["srope"], rope_rows(P + np.arange(ch)))
+        backend.write(0, im.io["qrope"], rope_rows(np.arange(ch)))
         return L, pad, att, pos
+
+
+# ---- the text stack's prefix run ------------------------------------------------------
+
+def _prefix_norm(x, g, eps: float, width: int):
+    """The QACT operand of RMSNorm(x) with the loaded gain tile g: x's rows are the card's
+    padded width (the projections' K), the norm over the first `width` columns -- the pad
+    columns are 0 -- and the gain padded with zeros, so the operand's K is whole D blocks."""
+    gp = ol.zeros([x.cols])
+    gp[:width].set(g)
+    ss = ol.sumsq(x[:, :width])
+    return ol.quantize(x, rscale=ol.rsqrt(ss * (1.0 / width) + eps), cscale=gp)
+
+
+def _area_rope(desc, r0, n: int):
+    """The rows [r0, r0 + n) of a host-written RoPE area as the (cos, sin) tiles (lerobot's
+    halves, the first and second half of each row)."""
+    t = desc[r0:r0 + n, :]
+    half = t.shape[1] // 2
+    return ol.load(t[:, :half]), ol.load(t[:, half:])
+
+
+def _pad_cols(x, width: int):
+    """x's rows widened to `width` columns with zeros (the MM's K is whole D blocks)."""
+    if x.cols == width:
+        return x
+    out = ol.zeros([x.rows, width])
+    out[:, :x.cols].set(x)
+    return out
+
+
+def _attend_group(lw, q, c, sn, seq, v, n: int):
+    """A group's n rows through the attention: q [n, heads*head] RoPE'd at the (c, sn) rows,
+    every query head against its KV head's cache `lw.kv` (the span `seq`), the outputs
+    [n, heads*head]."""
+    s = v.spec
+    d, nq, G = s.head, s.heads, s.heads // s.kv_heads
+    scale = ol.LOG2E / math.sqrt(d)
+    o = ol.empty([n, nq * d])
+
+    def queries(h):
+        """Query head h of the group's rows, RoPE'd and padded to the card's head."""
+        def emit():
+            return _rope_rows_padded(q[:, h * d:(h + 1) * d], c, sn)
+        return emit
+
+    def emit(i, acc, l):
+        o[:, i * d:(i + 1) * d].set(acc * ol.recip(l)[:, None])
+
+    _attend_heads([queries(h) for h in range(nq)], lw.kv, [h // G for h in range(nq)],
+                  [seq] * nq, v.block, scale, depth=ATTN_DEPTH, emit=emit)
+    return o
+
+
+def _prefix_blocks(v, r0, L: int):
+    """A mask group's attention span: the prefix's L keys in blocks of ATTN_BLOCK, each block
+    carrying the group's additive tile (Prefix.compose's: the group of MCOLS query rows' mask
+    rows, -0/-inf). A block's length is whole D blocks (the MM's K), ending at the cache's
+    cap; the keys past L are all -inf in the tiles and weigh nothing."""
+    cfg, cap, B = v.im.cfg, v.im.cap, v.block
+    D, mc = cfg.D, cfg.MCOLS
+    nb = -(-cap // B)
+    g = Affine.of(r0).div_exact(mc)               # the mask group's index
+    used = -(-L // B)
+    items = []
+    for b in range(used):
+        t0 = b * B
+        n = min(B, cap - t0)
+        if b == used - 1:                          # (the last block's keys)
+            n = min(n, -(-(L - t0) // D) * D)
+        addr = Affine.of(v.mask.base) + (g * nb + b) * (mc * (B + 1) * 4)
+        items.append((t0, n, Additive(addr, B)))
+    return Blocks(items)
+
+
+@ol.jit
+def prefix_kv(v, lw, L: int):
+    """The prefix stack's K/V pass of one layer: every row's K (RoPE'd at the host's rows) and
+    V appended to the layer's cache, a mask group of MCOLS rows at a time. The whole cache
+    fills before any row attends: the prefix's attention is bidirectional."""
+    s, im = v.spec, v.im
+    d, eps = s.head, s.eps
+    g_in = ol.load(lw.g_in)
+
+    xk = getattr(lw, "xk", None)                   # (the expert's cross layer's input)
+
+    def body(r0, n):
+        x = ol.load(v.prefix[r0:r0 + n, :])
+        xs = _prefix_norm(x, g_in, eps, v.H)
+        k = ol.dot(xs, lw.wk)                      # [n, kv_heads*d]
+        vv = ol.dot(xs, lw.wv)
+        del xs
+        c, sn = _area_rope(v.rope, r0, n)
+        for j in range(s.kv_heads):
+            kj = _rope_rows_padded(k[:, j * d:(j + 1) * d], c, sn)
+            vj = _padded(vv[:, j * d:(j + 1) * d])
+            vit_append(lw.kv, j, r0, kj, vj)
+            if xk is not None:                     # (fp32, as the cross layer re-projects it)
+                ol.store(xk[r0:r0 + n, j * d:(j + 1) * d], kj[:, :d])
+                ol.store(lw.xv[r0:r0 + n, j * d:(j + 1) * d], vj[:, :d])
+            del kj, vj
+    row_groups(L, im.cfg.MCOLS, body)
+
+
+@ol.jit
+def prefix_layer(v, lw, L: int):
+    """The prefix stack's layer: q at the host's RoPE rows, the attention over the layer's
+    whole cache (the prefix-LM mask's additive tiles), o_proj into the residual, then the
+    SwiGLU MLP -- a mask group at a time, the residual read from and written back to the
+    prefix area (a group's rows are its own: the groups do not overlap)."""
+    s, im = v.spec, v.im
+    d, H = s.head, v.H
+    eps = s.eps
+    g_in, g_post = ol.load(lw.g_in), ol.load(lw.g_post)
+
+    def body(r0, n):
+        x = ol.load(v.prefix[r0:r0 + n, :])
+        xs = _prefix_norm(x, g_in, eps, H)
+        q = ol.dot(xs, lw.wq)                      # [n, heads*d]
+        del xs
+        c, sn = _area_rope(v.rope, r0, n)
+        o = _attend_group(lw, q, c, sn, _prefix_blocks(v, r0, L), v, n)
+        del q, c, sn
+        y = ol.dot(ol.quantize(_pad_cols(o, lw.wo.shape[1]), free=True), lw.wo)
+        x[:, :H].set(x[:, :H] + y)
+        del y
+        y2 = swiglu_down(_prefix_norm(x, g_post, eps, H), lw.wg, lw.wu, lw.wd)
+        x[:, :H].set(x[:, :H] + y2)
+        del y2
+        ol.store(v.prefix[r0:r0 + n, :], x)
+    row_groups(L, im.cfg.MCOLS, body)
+
+
+class TextStack:
+    """The text stack's prefix run on the card: the host's prefix rows (Prefix.compose)
+    through the spec's layers, each layer's K/V pass before its rows' attention (the prefix's
+    attention is bidirectional: every row reads every key, the kinds' mask the additive
+    tiles). The residual rows stay in the prefix area between layers -- a mask group reads
+    and writes its own rows -- so the run needs no other work area. What the expert reads is
+    the cache (the forward's final norm and lm_head are not this stage's). A run needs the
+    cache's cap a whole D block multiple and `L <= cap`."""
+
+    def __init__(self, im: Image):
+        self.im = im
+        self._prog = {}
+
+    def check(self, L: int) -> None:
+        cap, D = self.im.cap, self.im.cfg.D
+        if cap % D:
+            raise ValueError(f"the text stack's cache cap {cap} is not a multiple of D {D}")
+        if L > self.im.rows:
+            raise ValueError(f"the prefix's {L} rows exceed the image's {self.im.rows}")
+        if L > cap:
+            raise ValueError(f"the prefix's {L} rows exceed the cache's {cap}")
+
+    def descriptors(self) -> SimpleNamespace:
+        """The phases' `v`: the prefix's rows, RoPE rows and mask tiles, the widths."""
+        s, im, mc = self.im.spec, self.im, self.im.cfg.MCOLS
+        B = ATTN_BLOCK
+        ng, nb = -(-im.rows // mc), -(-im.cap // B)
+        return SimpleNamespace(
+            spec=s, im=im, H=s.hidden, hp=im.hp, block=B,
+            prefix=_tdesc(im.io["prefix"], (im.rows, im.hp)),
+            rope=_tdesc(im.io["rope"], (im.rows, s.head)),
+            mask=_tdesc(im.io["mask"], (ng * nb * mc, B + 1)))
+
+    def programs(self, L: int):
+        """({name: (programs, run_args)}, the runs in order): a K/V and a layer run for each
+        of the spec's layers."""
+        self.check(L)
+        v, dsc = self.descriptors(), self.im.descriptors()
+        P, runs = {}, []
+        for li in range(self.im.spec.layers):
+            lw = dsc.text_layer(li)
+            for kind, kern in (("kv", prefix_kv), ("a", prefix_layer)):
+                b = kern.trace(self.im.cfg, 0, {"v": v, "lw": lw, "L": L})
+                name = f"{kind}{li}"
+                P[name] = ([b.finish()], list(b.run_args))
+                runs.append((name, {}))
+        return P, runs
+
+    def run(self, backend, L: int) -> None:
+        """The prefix's rows through every layer on `backend` (one slice), the K/V caches
+        filled as `Reference.prefix` fills them."""
+        from ..compiler import arg_words
+        progs = self._prog.get(L)
+        if progs is None:
+            progs = self._prog[L] = self.programs(L)
+        P, runs = progs
+        for name, vals in runs:
+            prog, ra = P[name]
+            backend.run(prog, args=arg_words(ra, vals))
+
+
+# ---- the expert's denoising -----------------------------------------------------------
+
+def _suffix_blocks(v, r0, upto: int, cross: bool):
+    """A suffix group's attention span: the cache's keys [0, upto) in blocks of ATTN_BLOCK,
+    each with the group's additive tile -- the suffix's mask (the prefix's pads and the
+    chunk's causal rows) or, for a cross layer, the prefix-only one (one tile a block). A
+    block's length is whole D blocks; the keys past `upto` are -inf in the tiles."""
+    cfg, cap, B = v.im.cfg, v.im.cap, v.block
+    D, mc = cfg.D, cfg.MCOLS
+    nb = -(-cap // B)
+    used = -(-upto // B)
+    items = []
+    for b in range(used):
+        t0 = b * B
+        n = min(B, cap - t0)
+        if b == used - 1:
+            n = min(n, -(-(upto - t0) // D) * D)
+        if cross:
+            addr = Affine.of(v.cmask.base) + b * (mc * (B + 1) * 4)
+        else:
+            g = Affine.of(r0).div_exact(mc)
+            addr = Affine.of(v.smask.base) + (g * nb + b) * (mc * (B + 1) * 4)
+        items.append((t0, n, Additive(addr, B)))
+    return Blocks(items)
+
+
+@ol.jit
+def suffix_embed(v, lw, L: int):
+    """The chunk's rows from the flow's x: action_in_proj(x_t) with its bias, the step's time
+    row broadcast beside it, then action_time_mlp_in / silu / out (their biases too) -> the
+    expert's input rows."""
+    s, im = v.spec, v.im
+    E, he, K, mc = s.expert_hidden, v.he, lw.mlp_in.shape[1], im.cfg.MCOLS
+    tin = ol.load(v.time)[:E]
+    b_in, b_mi, b_mo = ol.load(lw.action_in_b), ol.load(lw.mlp_in_b), ol.load(lw.mlp_out_b)
+
+    def body(r0, n):
+        a = ol.dot(ol.quantize(ol.load(v.x_t[r0:r0 + n, :]), free=True), lw.action_in)
+        z = ol.zeros([n, K])
+        z[:, :E].set(a + b_in[None, :])
+        z[:, E:2 * E].set(tin[None, :])
+        del a
+        h = _silu(ol.dot(ol.quantize(z, free=True), lw.mlp_in) + b_mi[None, :])
+        y = ol.dot(ol.quantize(_pad_cols(h, he), free=True), lw.mlp_out) + b_mo[None, :]
+        ol.store(v.chunk[r0:r0 + n, :], _pad_cols(y, he))
+    row_groups(s.chunk, mc, body)
+
+
+def _expert_tail(x, lw, v, g_post, o):
+    """The layer's tail: o_proj into the residual, then the SwiGLU MLP (x is the chunk area's
+    group of rows: the expert's E columns and zero padding)."""
+    s = v.spec
+    E = s.expert_hidden
+    y = ol.dot(ol.quantize(_pad_cols(o, lw.wo.shape[1]), free=True), lw.wo)
+    x[:, :E].set(x[:, :E] + y)
+    del y
+    y2 = swiglu_down(_prefix_norm(x, g_post, s.eps, E), lw.wg, lw.wu, lw.wd)
+    x[:, :E].set(x[:, :E] + y2)
+
+
+@ol.jit
+def expert_self(v, lw, L: int):
+    """An expert self layer over the chunk's rows: q/k/v at the suffix's positions (K and V
+    appended to the VLM layer's cache after its prefix rows), the attention over the prefix
+    and the chunk's causal rows (the suffix mask's tiles), o_proj and the MLP."""
+    s, im = v.spec, v.im
+    d, E, eps, mc = s.head, s.expert_hidden, s.eps, im.cfg.MCOLS
+    g_in, g_post = ol.load(lw.g_in), ol.load(lw.g_post)
+
+    def body(r0, n):
+        x = ol.load(v.chunk[r0:r0 + n, :])
+        xs = _prefix_norm(x, g_in, eps, E)
+        k = ol.dot(xs, lw.wk)
+        vv = ol.dot(xs, lw.wv)
+        q = ol.dot(xs, lw.wq)                      # [n, heads*d]
+        del xs
+        c, sn = _area_rope(v.srope, r0, n)
+        for j in range(s.kv_heads):
+            kj = _rope_rows_padded(k[:, j * d:(j + 1) * d], c, sn)
+            vj = _padded(vv[:, j * d:(j + 1) * d])
+            vit_append(lw.kv, j, L + r0, kj, vj)
+            del kj, vj
+        del k, vv
+        o = _attend_group(lw, q, c, sn, _suffix_blocks(v, r0, L + s.chunk, False), v, n)
+        del q, c, sn
+        _expert_tail(x, lw, v, g_post, o)
+        ol.store(v.chunk[r0:r0 + n, :], x)
+    row_groups(s.chunk, mc, body)
+
+
+@ol.jit
+def expert_cross(v, lw, L: int):
+    """An expert cross layer over the chunk's rows: q at the suffix's re-zeroed positions
+    (0 .. chunk-1), the attention over the prefix's cache, which this layer's own k/v_proj
+    re-projected (cross_prep), then o_proj and the MLP (no K/V of its own)."""
+    s, im = v.spec, v.im
+    d, E, eps, mc = s.head, s.expert_hidden, s.eps, im.cfg.MCOLS
+    g_in, g_post = ol.load(lw.g_in), ol.load(lw.g_post)
+
+    def body(r0, n):
+        x = ol.load(v.chunk[r0:r0 + n, :])
+        xs = _prefix_norm(x, g_in, eps, E)
+        q = ol.dot(xs, lw.wq)
+        del xs
+        c, sn = _area_rope(v.qrope, r0, n)
+        o = _attend_group(lw, q, c, sn, _suffix_blocks(v, r0, L, True), v, n)
+        del q, c, sn
+        _expert_tail(x, lw, v, g_post, o)
+        ol.store(v.chunk[r0:r0 + n, :], x)
+    row_groups(s.chunk, mc, body)
+
+
+@ol.jit
+def cross_prep(v, lw, L: int):
+    """A cross layer's K/V: the prefix's fp32 K/V rows re-projected by the layer's own
+    k_proj / v_proj, written over the layer's cache (int8: what its attention reads). Step
+    invariant (the prefix's K/V are), so once a prefix."""
+    s, im = v.spec, v.im
+    d, nk, mc = s.head, s.kv_heads * s.head, im.cfg.MCOLS
+
+    def body(r0, n):
+        outs = []
+        for w, src in ((lw.cross_kv[0], lw.xk), (lw.cross_kv[1], lw.xv)):
+            zp = ol.zeros([n, w.shape[1]])
+            zp[:, :nk].set(ol.load(src[r0:r0 + n, :]))
+            outs.append(ol.dot(ol.quantize(zp, free=True), w))
+        yk, yv = outs
+        for j in range(s.kv_heads):
+            kj = _padded(yk[:, j * d:(j + 1) * d])
+            vj = _padded(yv[:, j * d:(j + 1) * d])
+            vit_append(lw.kv, j, r0, kj, vj)
+            del kj, vj
+    row_groups(L, mc, body)
+
+
+@ol.jit
+def expert_head(v, lw, L: int):
+    """The chunk's rows through the expert's last norm and action_out_proj (the flow's
+    velocity v_t, stored to v.act) and the Euler update x_t += dt * v_t."""
+    s, im = v.spec, v.im
+    E, A, mc, dt = s.expert_hidden, s.action_dim, im.cfg.MCOLS, -1.0 / s.steps
+    gn, b_out = ol.load(lw.norm), ol.load(lw.action_out_b)
+
+    def body(r0, n):
+        x = ol.load(v.chunk[r0:r0 + n, :])
+        y = ol.dot(_prefix_norm(x, gn, s.eps, E), lw.action_out) + b_out[None, :]   # [n, A]
+        ol.store(v.act[r0:r0 + n, :], y)
+        xt = ol.load(v.x_t[r0:r0 + n, :])
+        xt[:, :A].set(xt[:, :A] + y * dt)
+        ol.store(v.x_t[r0:r0 + n, :], xt)
+    row_groups(s.chunk, mc, body)
+
+
+class Expert:
+    """The action expert's denoising on the card (`Reference.denoise_step`): the chunk's rows
+    from the flow's x (suffix_embed), the spec's layers over the prefix's cache -- the self
+    ones append the chunk's own K/V after the prefix's rows and attend both (the suffix
+    mask's tiles), the cross ones attend the prefix's K/V re-projected by their own k/v_proj
+    -- then the last norm, action_out_proj and the Euler update. The cross layers'
+    re-projected K/V are step invariant: `prepare` writes them once a prefix (cross_prep,
+    over the int8 cache the text stack filled: the fp32 copies are its input). `sample` runs
+    the flow's steps (`euler`: t from 1 down by 1/steps) and returns the chunk."""
+
+    def __init__(self, im: Image):
+        self.im = im
+        self._prog, self._prep = {}, {}
+
+    def check(self, L: int) -> None:
+        s, im = self.im.spec, self.im
+        if s.chunk > im.rows:
+            raise ValueError(f"the chunk's {s.chunk} rows exceed the image's {im.rows}")
+        if L + s.chunk > im.cap:
+            raise ValueError(f"the prefix's {L} rows and the chunk's {s.chunk} exceed the "
+                             f"cache's {im.cap}")
+
+    def descriptors(self) -> SimpleNamespace:
+        """The phases' `v`: the chunk's rows, the flow's x and actions, the time row, the
+        suffix and cross masks and RoPE rows."""
+        s, im, mc = self.im.spec, self.im, self.im.cfg.MCOLS
+        B, nb = ATTN_BLOCK, -(-self.im.cap // ATTN_BLOCK)
+        sg = -(-s.chunk // mc)
+        return SimpleNamespace(
+            spec=s, im=im, he=im.he, ha=im.ha, block=B,
+            x_t=_tdesc(im.io["x_t"], (s.chunk, im.ha)),
+            chunk=_tdesc(im.io["chunk"], (s.chunk, im.he)),
+            time=_tdesc(im.io["time"], (im.he,)),
+            act=_tdesc(im.io["act"], (s.chunk, s.action_dim)),
+            srope=_tdesc(im.io["srope"], (s.chunk, s.head)),
+            qrope=_tdesc(im.io["qrope"], (s.chunk, s.head)),
+            smask=_tdesc(im.io["smask"], (sg * nb * mc, B + 1)),
+            cmask=_tdesc(im.io["cmask"], (nb * mc, B + 1)))
+
+    def _wrap(self):
+        """The wrapper's projections (the suffix's and the readout's)."""
+        d = self.im.descriptors()
+        return SimpleNamespace(action_in=d.q("action_in_proj.weight"),
+                               action_in_b=d.t("action_in_proj.bias"),
+                               mlp_in=d.q("action_time_mlp_in.weight"),
+                               mlp_in_b=d.t("action_time_mlp_in.bias"),
+                               mlp_out=d.q("action_time_mlp_out.weight"),
+                               mlp_out_b=d.t("action_time_mlp_out.bias"),
+                               action_out=d.q("action_out_proj.weight"),
+                               action_out_b=d.t("action_out_proj.bias"),
+                               norm=d.expert_layer(0).norm)
+
+    def _layer(self, li: int):
+        """VLM layer li's expert weights and cache (an expert layer serves each of its
+        `multiple_of` VLM layers' caches)."""
+        return self.im.descriptors().expert_layer(li // self.im.spec.multiple_of, li)
+
+    def prepare(self, backend, L: int) -> None:
+        """The cross layers' re-projected K/V into their caches (once a prefix)."""
+        from ..compiler import arg_words
+        progs = self._prep.get(L)
+        if progs is None:
+            v = self.descriptors()
+            progs = self._prep[L] = []
+            for li in self.im.cross_layers:
+                b = cross_prep.trace(self.im.cfg, 0, {"v": v, "lw": self._layer(li), "L": L})
+                progs.append(([b.finish()], list(b.run_args)))
+        for prog, ra in progs:
+            backend.run(prog, args=arg_words(ra, {}))
+
+    def programs(self, L: int):
+        """({name: (programs, run_args)}, the runs in order): the suffix's embedding, the
+        spec's layers, the readout and the Euler update."""
+        self.check(L)
+        v, wrap, s = self.descriptors(), self._wrap(), self.im.spec
+        steps = [("embed", suffix_embed, wrap)]
+        steps += [(f"e{li}", (expert_self if s.self_attends(li) else expert_cross),
+                   self._layer(li)) for li in range(s.layers)]
+        steps.append(("head", expert_head, wrap))
+        P, runs = {}, []
+        for name, kern, lw in steps:
+            b = kern.trace(self.im.cfg, 0, {"v": v, "lw": lw, "L": L})
+            P[name] = ([b.finish()], list(b.run_args))
+            runs.append(name)
+        return P, runs
+
+    def write_time(self, backend, time) -> None:
+        """The step's time row (lerobot's sinusoidal embedding, the host's: the card has no
+        sin/cos) into the time area, zeros to the padded width."""
+        s = self.im.spec
+        row = np.zeros(self.im.he, np.float32)
+        row[:s.expert_hidden] = time_embedding(np.asarray([time], np.float64), s.expert_hidden,
+                                               s.min_period, s.max_period)[0, 0]
+        backend.write(0, self.im.io["time"], row)
+
+    def denoise(self, backend, L: int, time) -> None:
+        """One flow step's velocity (denoise_step): the time row, the suffix, every layer and
+        the readout, which also takes x_t to x_t + dt * v."""
+        from ..compiler import arg_words
+        progs = self._prog.get(L)
+        if progs is None:
+            progs = self._prog[L] = self.programs(L)
+        P, runs = progs
+        self.write_time(backend, time)
+        for name in runs:
+            prog, ra = P[name]
+            backend.run(prog, args=arg_words(ra, {}))
+
+    def sample(self, backend, L: int, noise, steps: int | None = None) -> np.ndarray:
+        """`sample_actions`: x_t from the noise at time 1 down to time 0 by `steps` Euler
+        steps of dt = -1/steps (the reference's NOISE_AT_ONE), the final chunk [chunk,
+        action_dim]."""
+        s = self.im.spec
+        steps = steps or s.steps
+        x = np.zeros((s.chunk, self.im.ha), np.float32)
+        x[:, :s.action_dim] = np.asarray(noise, np.float32).reshape(s.chunk, s.action_dim)
+        backend.write(0, self.im.io["x_t"], x)
+        dt = -1.0 / steps
+        for k in range(steps):
+            self.denoise(backend, L, np.float32(1.0 + k * dt))
+        out = backend.read(0, self.im.io["x_t"], 4 * s.chunk * self.im.ha).view(np.float32)
+        return out.reshape(s.chunk, self.im.ha)[:, :s.action_dim]
+
+
+# ---- the host's image preprocessing ---------------------------------------------------
+
+def resize_with_pad(img: np.ndarray, height: int, width: int, pad_value: float = 0.0) -> np.ndarray:
+    """lerobot's resize_with_pad (policies/common/vla_utils.py, the smolvla/xvla convention),
+    numpy: [c, h, w] fp32 to [c, height, width], the aspect kept (ratio = max of the two,
+    bilinear at align_corners=False's half-pixel centers) and the resized image padded LEFT
+    and TOP with `pad_value` (openpi's centered variant is another function)."""
+    c, h, w = img.shape
+    if h == height and w == width:
+        return np.asarray(img, np.float32)
+    ratio = max(w / width, h / height)
+    rh, rw = int(h / ratio), int(w / ratio)
+    ys = (np.arange(rh, dtype=np.float64) + 0.5) * (h / rh) - 0.5
+    xs = (np.arange(rw, dtype=np.float64) + 0.5) * (w / rw) - 0.5
+    y0, x0 = np.floor(ys).astype(int), np.floor(xs).astype(int)
+    y0c, x0c = np.clip(y0, 0, h - 1), np.clip(x0, 0, w - 1)
+    y1c, x1c = np.clip(y0 + 1, 0, h - 1), np.clip(x0 + 1, 0, w - 1)
+    wy, wx = ys - y0, xs - x0
+    a = img[:, y0c][:, :, x0c]
+    b = img[:, y0c][:, :, x1c]
+    d = img[:, y1c][:, :, x0c]
+    e = img[:, y1c][:, :, x1c]
+    out = ((a * (1 - wy)[:, None] + d * wy[:, None]) * (1 - wx)[None, :]
+           + (b * (1 - wy)[:, None] + e * wy[:, None]) * wx[None, :])
+    pad_h, pad_w = height - rh, width - rw
+    if pad_h or pad_w:
+        padded = np.full((c, height, width), np.float32(pad_value), np.float32)
+        padded[:, pad_h:, pad_w:] = out               # (the LEFT and TOP padding)
+        out = padded
+    return out.astype(np.float32)
+
+
+def prepare_images(images, size) -> list:
+    """The policy's prepare_images: each camera's pixels ([b, c, h, w] or [c, h, w]; fp32
+    [0, 1] or uint8, divided by 255) resized with padding to `size` (the policy's
+    `resize_imgs_with_padding`), then [0, 1] -> [-1, 1] (the SigLIP range the policy asks
+    for). Returns one [c, height, width] fp32 tensor a camera, the batch's first item."""
+    out = []
+    for im in images:
+        x = np.asarray(im, np.float32)
+        if x.ndim == 4:
+            x = x[0]
+        if np.issubdtype(np.asarray(im).dtype, np.integer):
+            x = x / np.float32(255.0)
+        h, w = x.shape[-2:]
+        if (h, w) != tuple(size):
+            x = resize_with_pad(x, size[0], size[1])
+        out.append(x * np.float32(2.0) - np.float32(1.0))
+    return out
+
+
+class Policy:
+    """The policy on the card: one observation in, a chunk of actions out (docs/smolvla.md 7)
+    -- the host's preprocessing, the tower and connector per camera (Vision.encode), the
+    prefix's composition and text stack, the expert's cross layers' re-projection (once a
+    prefix length) and the flow's `steps` Euler steps. The card runs one sequence an
+    observation (the batch's first item), so everything the batch holds beyond it is the
+    caller's. The language tokens (and their pads), the state and the images' pixels are the
+    lerobot processor pipeline's (tokenizer, the state's normalization, ToFloatImage) --
+    what the model's math reads; the noise is the flow's x at time 1 (None: a fresh standard
+    normal)."""
+
+    def __init__(self, im: Image, backend, W: dict, resize: tuple = (512, 512), seed: int = 0):
+        if im.vision is None:
+            raise ValueError("the image has no vision side (Spec.image's vision)")
+        self.im, self.backend, self.W = im, backend, W
+        self.resize, self.rng = tuple(resize), np.random.default_rng(seed)
+        self.stack, self.expert, self.vision = TextStack(im), Expert(im), Vision(im)
+        self.prepared = None                    # (L) the cross layers' re-projection's
+
+    def actions(self, lang_tokens, lang_pad, state, images, noise=None, steps=None):
+        """The observation: `lang_tokens` [1, lang_len], `lang_pad` [1, lang_len] (True where
+        the token counts), `state` [1, state_dim] (the processor's normalized), `images` the
+        cameras' pixel arrays [1, c, h, w] (uint8 or fp32 [0, 1]). Returns the chunk
+        [chunk, action_dim]."""
+        s, be = self.im.spec, self.backend
+        imgs = [self.vision.encode(be, *self._camera(x))[None] for x in images]
+        L, pad, att, pos = Prefix(self.im).compose(be, self.W, lang_tokens, lang_pad, state,
+                                                  imgs)
+        self.stack.run(be, L)
+        if self.prepared != L:                  # (the prefix length changed)
+            self.expert.prepare(be, L)
+            self.prepared = L
+        if noise is None:
+            noise = self.rng.standard_normal((s.chunk, s.action_dim)).astype(np.float32)
+        return self.expert.sample(be, L, noise, steps)
+
+    def _camera(self, img) -> tuple:
+        """One camera's pixels (uint8 or fp32 [0, 1]) to the tower's patch rows (a square
+        grid's raster order, the window order) and its (h, w) in patches."""
+        vs = self.im.vision
+        x = prepare_images([img], self.resize)[0]
+        hp, wp = x.shape[-2] // vs.patch, x.shape[-1] // vs.patch
+        P = x.reshape(3, hp, vs.patch, wp, vs.patch).transpose(0, 1, 3, 2, 4) \
+            .reshape(-1, 3 * vs.patch ** 2)
+        return P, (hp, wp)
 
 
 def apply_rope(x, positions, max_wavelength=ROPE_WAVELENGTH):

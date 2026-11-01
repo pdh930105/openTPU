@@ -42,8 +42,9 @@ def test_compose_is_the_reference_s_embed_prefix(pre):
     ref = Reference(spec, w)
     embs, rpad, ratt = ref.embed_prefix(lang, lpad, state, images=imgs)
     assert L == embs.shape[1] == 4 + 4 + spec.lang_len + 1
-    got = be.mem[im.io["prefix"]].reshape(L, spec.hidden)
-    assert np.array_equal(got, embs[0])        # the images' rows scaled too
+    got = be.mem[im.io["prefix"]].reshape(L, im.hp)
+    assert np.array_equal(got[:, :spec.hidden], embs[0])   # the images' rows scaled too
+    assert not got[:, spec.hidden:].any()      # (the K padding's columns are zero)
     assert np.array_equal(pad, rpad[0]) and np.array_equal(att, ratt)
     assert np.array_equal(pos, np.cumsum(rpad[0].astype(np.int64)) - 1)
 

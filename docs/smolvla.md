@@ -77,6 +77,8 @@ prefix cache K/V (16 layers)   rel up to 3.4e-6
 denoise_step v_t (x2)          rel 2.5e-7 / 3.0e-7
 sample_actions chunk           rel 7.2e-7
 euler schedule identity test   rel 1.5e-7
+resize_with_pad (4 shapes)     rel 0 / 4.5e-8 (bit for bit a square)
+prepare_images ([-1, 1])       rel 6.8e-8
 vision tower (512x512)         rel 3.2e-6
 vision tower (masked 8x12/32x32) rel 3.4e-6
 vision tower (512x256, rect)   rel 3.2e-6
@@ -142,11 +144,18 @@ The plan's `Spec.image` is no longer a stub: `Image` (opentpu/llm/smolvla.py, th
 stage's first step) places the fused checkpoint's tensors at byte addresses in the run's
 format -- the Placement's order and truncation, every matrix K-padded to whole S * D chunks
 and quantized (int8 / int4 / fp4 / nvfp4, `Q.quantize_mxu`), the norms and biases fp32
-verbatim -- then the policy's areas: the text stack's K/V cache (`cap` tokens), the tower's
-crop work areas and its KV scratch, the connector's rows, the prefix embeddings and masks
-(the host's), the chunk's rows, the time embedding and the flow's x and actions. On the real
-checkpoint: 506 tensors (the plan's), weights 453.9 MiB with the scales (the plan's 447.9
-estimate), 489.4 MiB of the card's 4 GiB at cap 512. `load_weights` composes the fused dict
+verbatim -- then the policy's areas: the text stack's K/V cache (`cap` tokens, V^T untiled
+-- `VitKV`: the prefix kernel appends a mask group's rows at a loop-dependent token), the
+tower's crop work areas and its KV scratch, the connector's rows, the prefix's rows (the
+projections' K: hidden padded to whole chunks, 960 -> 1024, the pad columns zero), its RoPE
+rows and the additive mask tiles (the host's), the expert's suffix and cross mask tiles and
+suffix RoPE rows (the host's), the chunk's rows (padded to the expert's K, 720 -> 768),
+the time embedding and the flow's x and actions (padded to 32 -> 128), and the prefix's
+K/V in fp32 for the expert's 8 cross layers (`xk`/`xv`, the re-projection's operands).
+
+On the real checkpoint: 506 tensors (the plan's), weights 453.9 MiB with the scales (the
+plan's 447.9 estimate), 495.5 MiB of the card's 4 GiB at cap 512 (the text stack's caches
+10.3). `load_weights` composes the fused dict
 (`Reference.from_hf`'s rules, the policy's copies over the hub's); the fusion strips the
 whole `model.vlm_with_expert.vlm.` prefix (the policy's overlays used to land at
 `vlm.vlm.*`, harmless while the oracle passed -- the checkpoint's VLM copies are the hub's
@@ -177,6 +186,19 @@ re-projections as `cross_kv`), the I/O areas as Tensors.
 - `tests/test_smolvla_tower.py` — 4: the tiny tower and connector on the ISA simulator vs
   `VisionReference` (cosine >= 0.999 a row), `host_rows`' padding and position ids, and
   the real-sized tower's 38 programs tracing for the card.
+- `tests/test_smolvla_text.py` — 2: the tiny text stack's prefix run on the ISA simulator,
+  every layer's K/V cache read back and compared with `Reference.prefix`'s (cosine >= 0.999
+  a row, the padded rows excepted and unread: their query's keys are all masked), and the
+  real-sized stack's 32 programs tracing for the card (a 177-row prefix).
+- `tests/test_smolvla_expert.py` — 3: one denoise step's v_t (cosine >= 0.999 a row) and the
+  full 8-step chunk (cosine >= 0.999) against `Reference.denoise_step` / `sample_actions` on
+  the ISA simulator, and the real-sized expert's 18 programs plus its 8 cross layers tracing
+  for the card (a 50-row chunk).
+- `tests/test_smolvla_policy.py` — 2: `Policy.actions` -- one observation (a uint8 non-square
+  crop and a square fp32 camera, the host's resize_with_pad and [-1, 1]) through the whole
+  card pipeline (tower, connector, prefix, text stack, expert, the 8 Euler steps) vs
+  `Reference.sample_actions` (cosine >= 0.999 a row), and the preprocessing's conventions
+  (the left/top padding, the uint8 scale).
 - the oracle's ALL PASS above.
 
 ## 7. What remains from here
@@ -193,17 +215,44 @@ pads/kinds/positions, the RoPE rows at lerobot's wavelength 10000, and the addit
 tiles -- kernels/attention.py's `Additive`, -0/-inf, the query groups of MCOLS rows x the
 key blocks of ATTN_BLOCK; `Prefix` writes the Image's prefix/rope/mask areas, tests/
 test_smolvla_prefix.py checks it equal to `Reference.embed_prefix` and
-`make_att_2d_masks` bit for bit). Next: the text stack's prefix kernel -- a rows-run over
-the 16 layers (qwen3's `_attention_rows`/`_mlp` machinery; the differences: the
-prefix-LM additive mask tiles, the RoPE at wavelength 10000 from the written rows, the
-K/V cache's append of all L rows a layer, the 960->1024 padded Ks), then the expert's
-decode, which an LM's engine already has the machinery for except the cross-attention
-layers -- the expert cross-attends the fixed K/V cache the prefix's write filled and
-reloads it per layer with its own `k/v_proj` (`denoise_step`'s `linear(pk, k_proj)`), a
-re-projection the LMs' paths don't have; then the flow's Euler loop (10 steps of the same
-denoise step, the time's sin/cos embedding and the `action_time` MLPs and
-`action_out_proj` per step), and lerobot's preprocessing to feed the pixels
-(`resize_with_pad` to 512x512 and the [-1,1] scale, the host's, as in MiniCPM-V's rule:
-the host resizes, normalizes and cuts; the card multiplies). π0.5 (PaliGemma + Gemma
+`make_att_2d_masks` bit for bit). **Done: the text stack's prefix run** (`TextStack`:
+`prefix_kv` and `prefix_layer` traced for each of the 16 layers, tests/
+test_smolvla_text.py). Its shape follows the prefix's bidirectional attention, which a
+causal rows-run cannot be: a layer's K/V pass appends every row's K (RoPE'd at the host's
+rows) and V to the layer's cache before any of its rows attends, and only then the layer's
+run -- q, the attention over the whole cache with the prefix-LM additive tiles, o_proj and
+the SwiGLU MLP -- reads and rewrites the residual rows. Both are hardware loops over mask
+groups of MCOLS rows (`row_groups`): a group is exactly one tile of the mask table
+(`Additive`, `blocks` per key block), so a group's K/V appends at a loop-dependent token
+(hence the untiled V^T) and its rows are its own in the prefix area -- no other work area,
+which keeps the activation width at the projections' K (960 -> 1024, the pad columns zero;
+the QACT needs whole D blocks, and the RMSNorm's scale is over the 960 real columns). One
+program per layer a pass (32 a prefix), the 177-row bicmol prefix tracing for the card.
+**Done: the expert's denoising and the flow's Euler loop** (`Expert`: `suffix_embed`,
+`expert_self` / `expert_cross`, `cross_prep`, `expert_head`; tests/test_smolvla_expert.py).
+The chunk's rows live in their own area between the layers, padded to the expert's K
+(720 -> 768; the actions' 32 -> 128): `embed_suffix` is the action_in_proj, the step's time
+row beside it and the action_time MLP (their biases too), the layers alternate as the
+checkpoint says -- a self layer appends the chunk's own K/V after the prefix's rows in the
+VLM layer's cache and attends both (the suffix mask: the prefix's pads and the chunk's
+causal rows), a cross layer attends the prefix's cache alone, its q RoPE'd at the
+reference's re-zeroed positions (0 .. chunk-1) -- and the readout is the last norm,
+action_out_proj and the Euler update `x_t += dt * v_t`. The cross layers' K/V are
+`linear(prefix K/V, k/v_proj)`, step invariant: `prepare` re-projects them once a prefix.
+The prefix's K/V pass also writes those rows in fp32 (`xk`/`xv`): the card's cache is int8
+and cannot be an MM operand, and the fp32 rows are what the reference re-projects anyway.
+The 10 Euler steps are the same 18 programs (the suffix's embedding, 16 layers, the
+readout), the host writing each step's time row (the card has no sin/cos) and the card
+taking x_t from step to step; the tiny chunk is the reference's at cosine >= 0.999.
+**Done: the host's preprocessing and the policy driver** (`resize_with_pad` -- lerobot's
+left/top-padded bilinear, the oracle checks it bit for bit -- `prepare_images`' [-1, 1]
+scale, and `Policy`: one observation in, a chunk out, the three stages' runs in order and
+the cross layers' re-projection once a prefix length; tests/test_smolvla_policy.py: the
+whole tiny pipeline vs `Reference.sample_actions` at cosine >= 0.999, the oracle's own
+preprocessing checks). The language tokens, their pads and the state are the lerobot
+processor pipeline's (tokenizer, the state's normalization) -- what the model's math reads.
+
+Next: the engine/chat integration (a policy loop over the board's backend, the action
+queue's `n_action_steps` as lerobot's `select_action` does). π0.5 (PaliGemma + Gemma
 expert) and GR00T N1.6 (Cosmos + AdaLN DiT) follow the same order -- reference, oracle,
 registry, placement, kernels -- on the card sessions.

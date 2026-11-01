@@ -67,12 +67,14 @@ Python 3.12 -- 을 고정하고, `uv.lock`이 나머지를 잠근다). `HF_HUB_O
 입력으로 실행한다. 현재 결과:
 
 ```
-time_embedding                 rel 0.0
+time_embedding                 rel 0.0        embedding identical
 embed_prefix.embs              rel 2.2e-9
 prefix 캐시 K/V (16 레이어)     rel 최대 3.4e-6
 denoise_step v_t (x2)          rel 2.5e-7 / 3.0e-7
 sample_actions chunk           rel 7.2e-7
 euler 일정 항등 테스트          rel 1.5e-7
+resize_with_pad (4 형상)       rel 0 / 4.5e-8 (정사각형은 비트 단위)
+prepare_images ([-1, 1])       rel 6.8e-8
 vision tower (512x512)         rel 3.2e-6
 vision tower (마스킹 8x12/32x32) rel 3.4e-6
 vision tower (512x256)         rel 3.2e-6
@@ -135,10 +137,14 @@ SmolVLM2는 텍스트 레이어 32개를 싣고 오지만 bicmol 정책은 16을
 `Spec.image`는 더 이상 스텁이 아니다: `Image`(opentpu/llm/smolvla.py, 커널 단계의 첫 걸음)가
 융합 체크포인트의 텐서를 실행 형식의 바이트 주소에 놓는다 -- Placement의 순서와 절단 그대로,
 모든 행렬은 K를 `S * D` 청크로 0 패딩해 quantize(int8/int4/fp4/nvfp4, `Q.quantize_mxu`)하고
-norm과 bias는 fp32 그대로 -- 그 뒤 정책의 영역들: 텍스트 스택의 K/V 캐시(`cap` 토큰), 타워의
-크롭 작업 영역과 KV 스크래치, connector의 행들, 접두부 임베딩과 마스크(호스트의), 청크의 행,
-time 임베딩, 플로우의 x와 액션. 실제 체크포인트에서: 506 텐서(계획과 같음), 가중치 453.9 MiB
-(스케일 포함, 계획 추정 447.9), cap 512에서 카드 4 GiB 중 489.4 MiB. `load_weights`가 융합
+norm과 bias는 fp32 그대로 -- 그 뒤 정책의 영역들: 텍스트 스택의 K/V 캐시(`cap` 토큰,
+V^T는 untiled -- `VitKV`: prefix 커널이 마스크 그룹의 행들을 루프 의존 토큰에 append한다),
+타워의 크롭 작업 영역과 KV 스크래치, connector의 행들, 접두부의 행들(투영의 K: hidden을
+청크로 패딩한 960 -> 1024, 패드 열은 0), 그 RoPE 행과 additive 마스크 타일(호스트의),
+익스퍼트의 suffix/크로스 마스크 타일과 suffix RoPE 행(호스트의), 청크의 행(익스퍼트의 K:
+720 -> 768 패딩), time 임베딩, 플로우의 x와 액션(32 -> 128 패딩), 그리고 익스퍼트의 크로스
+8층이 재투영할 접두부 K/V의 fp32 사본(`xk`/`xv`). 실제 체크포인트에서: 506 텐서(계획과 같음), 가중치 453.9 MiB
+(스케일 포함, 계획 추정 447.9), cap 512에서 카드 4 GiB 중 495.5 MiB(텍스트 스택 캐시 10.3). `load_weights`가 융합
 dict를 만든다(`Reference.from_hf`의 규칙, 정책 사본이 hub 위를 덮는다); 융합은
 `model.vlm_with_expert.vlm.` 접두사 전체를 제거한다(정책 오버레이가 예전에는 `vlm.vlm.*`에
 놓였고 -- 오라클이 통과한 건 이 체크포인트의 VLM 사본이 hub의 것과 같아서 -- 이제 오버레이가
@@ -166,6 +172,19 @@ dict를 만든다(`Reference.from_hf`의 규칙, 정책 사본이 hub 위를 덮
 - `tests/test_smolvla_tower.py` -- 4개: ISA 시뮬레이터 위의 tiny 타워와 connector vs
   `VisionReference`(행마다 코사인 >= 0.999), `host_rows`의 패딩과 위치 id, 실사이즈
   12층의 38개 프로그램 fit.
+- `tests/test_smolvla_text.py` -- 2개: ISA 시뮬레이터 위의 tiny 텍스트 스택 prefix 런,
+  모든 층의 K/V 캐시를 되읽어 `Reference.prefix`의 것과 비교(행마다 코사인 >= 0.999;
+  패딩 행은 제외 -- 그 쿼리의 키가 전부 마스크되어 아무도 읽지 않는다), 177행 접두부의
+  실사이즈 스택 32개 프로그램 fit.
+- `tests/test_smolvla_expert.py` -- 3개: ISA 시뮬레이터 위에서 한 디노이즈 스텝의 v_t
+  (행마다 코사인 >= 0.999)와 8스텝 전체 청크(코사인 >= 0.999)를 `Reference.denoise_step`
+  / `sample_actions`와 비교, 50행 청크의 실사이즈 익스퍼트 18개 프로그램과 크로스 8층
+  fit.
+- `tests/test_smolvla_policy.py` -- 2개: `Policy.actions` -- 한 관측(uint8 비정사각
+  크롭과 정사각 fp32 카메라, 호스트의 resize_with_pad와 [-1,1])을 카드 파이프라인 전체
+  (타워, connector, 접두부, 텍스트 스택, 익스퍼트, 8 Euler 스텝) 통과시켜
+  `Reference.sample_actions`와 비교(행마다 코사인 >= 0.999), 전처리 규칙(좌·상 패딩,
+  uint8 스케일).
 - 위의 오라클 ALL PASS.
 
 ## 7. 여기서 남은 것
@@ -179,13 +198,38 @@ fit). **완료: 호스트의 접두부 구성** (`Prefix.compose`: 카메라 행
 언어 행 gather 후 스케일, state 행, pad/종류/위치, 파장 10000의 RoPE 행, additive 마스크
 타일 -- kernels/attention.py의 `Additive`(-0/-inf), MCOLS 행의 쿼리 그룹 x ATTN_BLOCK의
 키 블록; `Prefix`가 Image의 prefix/rope/mask 영역에 쓰고, tests/test_smolvla_prefix.py가
-`Reference.embed_prefix`와 `make_att_2d_masks`에 대해 비트 단위로 확인). 다음: 텍스트
-스택의 prefix 커널 -- 16층의 rows-run(qwen3의 `_attention_rows`/`_mlp` 기계; 차이점:
-prefix-LM additive 마스크 타일, 쓴 행들의 파장 10000 RoPE, 층마다 전 L행의 K/V 캐시
-append, 960->1024 패딩된 K), 그 다음 익스퍼트의 디코드 -- LM의 엔진에 이미 기계가 있되
-크로스 어텐션 레이어가 빠져 있는데, 익스퍼트는 접두부의 쓰기가 채운 고정 K/V 캐시를
-크로스 어텐션하고 레이어마다 자신의 `k/v_proj`로 다시 투영한다
-(`denoise_step`의 `linear(pk, k_proj)`), LM 경로에 없는 재투영; 그 다음 플로우의 Euler
-루프(같은 denoise 스텝 10회, time의 sin/cos 임베딩과 `action_time` MLP들과
-`action_out_proj`), 마지막으로 픽셀을 먹이는 lerobot의 전처리(`resize_with_pad` 512x512,
-[-1,1] 스케일 -- 호스트의 일). π0.5와 GR00T N1.6은 같은 순서로 온다.
+`Reference.embed_prefix`와 `make_att_2d_masks`에 대해 비트 단위로 확인). **완료: 텍스트
+스택의 prefix 런** (`TextStack`: `prefix_kv`와 `prefix_layer`를 16층 각각 추적,
+tests/test_smolvla_text.py). 모양은 접두부의 양방향 어텐션을 따른다 -- 인과적 rows-run일
+수 없다: 한 층의 K/V 패스가 모든 행의 K(호스트의 RoPE 행에서)와 V를 층의 캐시에 먼저
+append하고, 그 뒤에야 그 층의 런(q, 전 캐시 위의 어텐션 + prefix-LM additive 타일,
+o_proj, SwiGLU MLP)이 잔차 행들을 읽고 다시 쓴다. 둘 다 MCOLS 행의 마스크 그룹 위 하드웨어
+루프(`row_groups`)다: 그룹 하나가 마스크 표의 타일 하나와 정확히 같아(`Additive`, 키
+블록마다), 그룹의 K/V가 루프 의존 토큰에 append되고(그래서 V^T가 untiled) 그룹의 행들은
+prefix 영역 안의 자기 행들이다 -- 다른 작업 영역이 없고, 활성 폭이 투영의 K(960 -> 1024,
+패드 열은 0; QACT는 D 블록 단위를 요구하고 RMSNorm의 스케일은 실제 960 열로 계산)에
+머문다. 층마다 패스 하나에 프로그램 하나(접두부당 32개), 177행 bicmol 접두부가 카드에
+추적된다. **완료: 익스퍼트의 디노이즈와 플로우의 Euler 루프** (`Expert`: `suffix_embed`,
+`expert_self`/`expert_cross`, `cross_prep`, `expert_head`; tests/test_smolvla_expert.py).
+청크의 행들은 층 사이에 자기 영역에 살고, 익스퍼트의 K로 패딩된다(720 -> 768; 액션
+32 -> 128): `suffix_embed`는 `embed_suffix`(action_in_proj, 그 옆의 스텝 time 행,
+action_time MLP -- 바이어스까지), 층은 체크포인트가 말하는 대로 번갈아 간다 -- self 층은
+청크 자신의 K/V를 VLM 층 캐시의 접두부 행 뒤에 append하고 둘 다 어텐션하며(suffix 마스크:
+접두부의 패드 + 청크의 인과 행), 크로스 층은 접두부 캐시만 어텐션한다(q는 참조의 재영점
+위치 0..chunk-1로 RoPE) -- 그리고 읽기는 마지막 norm, action_out_proj, Euler 갱신
+`x_t += dt * v_t`. 크로스 층의 K/V는 `linear(접두부 K/V, k/v_proj)`이고 스텝 불변이므로
+`prepare`가 접두부마다 한 번 재투영한다. 접두부 K/V 패스가 그 행들을 fp32로도 써 두는데
+(`xk`/`xv`), 카드의 캐시는 int8이라 MM 연산자가 될 수 없고 애초에 참조가 재투영하는 것도
+fp32 행이다. 10번의 Euler 스텝은 같은 18개 프로그램(임베딩, 16층, 읽기)을 돌리고,
+호스트가 스텝의 time 행을(카드에는 sin/cos이 없다), 카드가 x_t를 스텝 사이에 갱신한다;
+tiny 청크는 참조와 코사인 >= 0.999. **완료: 호스트의 전처리와 정책 드라이버**
+(`resize_with_pad` -- lerobot의 좌·상 패딩 bilinear, 오라클이 비트 단위 검증 --
+`prepare_images`의 [-1,1] 스케일, 그리고 `Policy`: 관측 하나가 들어오면 카메라마다
+타워와 connector, compose, 텍스트 스택, 크로스 재투영(접두부 길이마다 한 번), Euler
+스텝들을 돌려 청크를 낸다; tests/test_smolvla_policy.py: tiny 전체 파이프라인이
+`Reference.sample_actions`와 코사인 >= 0.999, 오라클의 전처리 체크들). 언어 토큰과 그
+패드, state는 lerobot 프로세서 파이프라인(토크나이저, state 정규화)의 것 -- 모델의
+수학이 읽는 것.
+
+다음: 엔진 통합(보드 백엔드 위의 정책 루프, lerobot의 `select_action`처럼 액션 큐의
+`n_action_steps`). π0.5와 GR00T N1.6은 같은 순서로 온다.

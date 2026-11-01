@@ -162,10 +162,12 @@ def test_descriptors_and_the_expert_cross_layers(img):
             assert len(el.cross_kv) == 2 and el.cross_kv[0].shape == (32, 128)
         else:
             assert not hasattr(el, "cross_kv")
-    # the I/O areas as Tensors
-    assert d.io["prefix"].shape == (32, spec.hidden)
-    assert d.io["chunk"].shape == (spec.chunk, spec.expert_hidden)
-    assert d.io["x_t"].shape == (spec.chunk, spec.action_dim)
+    # the I/O areas as Tensors (the rows are the projections' K: padded to D blocks)
+    assert d.io["prefix"].shape == (32, im.hp) and im.hp == 128
+    assert d.io["chunk"].shape == (spec.chunk, im.he) and im.he == 128
+    assert d.io["x_t"].shape == (spec.chunk, im.ha) and im.ha == 128
+    assert d.io["srope"].shape == (spec.chunk, spec.head)
+    assert d.io["act"].shape == (spec.chunk, spec.action_dim)
 
 
 def test_spec_image_and_the_formats(img):

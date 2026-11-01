@@ -47,10 +47,13 @@ SmolVLA는 lerobot의 vision-language-action 정책이다: SmolVLM2-500M VLM(Sig
   norm/bias는 fp32 그대로
 - 타워의 LayerNorm bias는 다음 linear의 bias로 fold (q/k/v는 LN1에서, fc1은 LN2에서;
   out_proj와 fc2는 원본 유지 -- 이들은 어텐션 출력과 gelu 출력에 작용)
-- 영역들: 텍스트 스택 K/V 캐시 (16층 × 5 KV 헤드, KVDesc 레이아웃, cap 토큰), 타워 작업
-  영역 (P/E/X/Q/O, VitKV 스크래치), connector의 shuffled 행과 출력, prefix 임베딩/rope/
-  마스크 타일, 청크 행, time 임베딩, x_t와 act
-- 실제 체크포인트: 가중치 453.9 MiB (스케일 포함), 전체 이미지 **489.4 MiB** / 4 GiB (cap 512)
+- 영역들: 텍스트 스택 K/V 캐시 (16층 × 5 KV 헤드, VitKV 레이아웃, cap 토큰), 타워 작업
+  영역 (P/E/X/Q/O, VitKV 스크래치), connector의 shuffled 행과 출력, prefix 행(960→1024
+  패딩)/rope/마스크 타일, 익스퍼트의 suffix·크로스 마스크 타일과 suffix rope 행, 청크 행
+  (720→768), time 임베딩, x_t/act(32→128), 그리고 접두부 K/V의 fp32 사본(`xk`/`xv`, 크로스
+  8층)
+- 실제 체크포인트: 가중치 453.9 MiB (스케일 포함), 전체 이미지 **495.5 MiB** / 4 GiB (cap 512,
+  텍스트 스택 캐시 10.3 -- 익스퍼트의 크로스 8층이 재투영할 K/V의 fp32 사본 포함)
 - `descriptors()`: 커널이 묶는 뷰 -- `q`/`t` (이름별), `text_layer(li)`, `expert_layer(e)`
   (크로스 레이어의 재투영 `cross_kv` 포함), I/O 영역
 - `load_weights`: 융합 체크포인트를 참조 이름의 fp32 dict로 (정책의 사본이 hub를 이기도록
@@ -77,20 +80,48 @@ SmolVLA는 lerobot의 vision-language-action 정책이다: SmolVLM2-500M VLM(Sig
   (`kernels/attention.py`의 `Additive`: -0/-inf, MCOLS 행 쿼리 그룹 × ATTN_BLOCK 키 블록)
 - `Reference.embed_prefix`와 `make_att_2d_masks`에 대해 **비트 단위 동일** (테스트 2개)
 
-### 다음: 텍스트 스택 prefix 커널
-- 16층 rows-run (qwen3의 `_attention_rows`/`_mlp` 기계 재사용), 차이점 셋: prefix-LM
-  additive 타일, 쓴 행들의 RoPE, 층마다 전 L행 K/V append (960→1024 패딩된 K)
-- 그 뒤: 익스퍼트 디코드 (cross-attention의 K/V 재투영 `cross_kv` -- 캐시 int8 K/V를 로드해
-  스케일을 곱하고 QACT로 재양자화, LM 경로에 없는 경로), 플로우 Euler 루프 (10스텝, time
-  임베딩, action_time MLP, action_out_proj), lerobot 전처리 (resize_with_pad 512×512, [-1,1],
-  호스트), 엔진/채팅/검증 통합
+### 완료: 텍스트 스택 prefix 런
+- `TextStack`: 층마다 두 프로그램 -- `prefix_kv`가 전 L행의 K(RoPE)와 V를 층의 캐시에
+  append하고, 그 뒤 `prefix_layer`가 q, 전 캐시 위의 어텐션(prefix-LM additive 타일),
+  o_proj, SwiGLU MLP를 한다. 양방향이라 층 안의 캐시가 먼저 다 차야 한다
+- 둘 다 MCOLS 행의 마스크 그룹 위 하드웨어 루프(`row_groups`): 그룹 하나가 마스크 표 타일
+  하나와 같고, V^T가 untiled(`VitKV`)라 루프 의존 토큰에 append된다. 잔차는 prefix 영역을
+  그대로 쓴다 (투영의 K: 960→1024 패딩, 패드 열 0; RMSNorm 스케일은 실제 960 열)
+- 검증: tiny 4층 스택의 전 층 캐시가 `Reference.prefix`와 행마다 **코사인 ≥ 0.999**
+  (패딩 행 제외: 그 쿼리의 키가 전부 마스크되어 아무도 읽지 않는다), 실사이즈 16층 32개
+  프로그램 fit (177행 접두부)
+
+### 완료: 익스퍼트 디노이즈와 플로우 Euler 루프
+- `Expert`: `suffix_embed`(action_in_proj + time 행 + action_time MLP, 바이어스 포함),
+  16층(-- self 층은 청크 K/V를 VLM 층 캐시의 접두부 뒤에 append하고 둘 다 어텐션, 크로스
+  층은 접두부만; q는 self가 P+r, 크로스가 0..chunk-1로 RoPE), `expert_head`(마지막 norm,
+  action_out_proj, Euler 갱신 `x_t += dt·v_t`)
+- 크로스 층의 K/V 재투영은 스텝 불변: 접두부 K/V 패스가 fp32 사본(`xk`/`xv`)도 쓰고,
+  `prepare`가 접두부마다 한 번 `cross_prep`으로 캐시에 다시 쓴다 (int8 캐시는 MM 연산자가
+  될 수 없다)
+- 10 스텝은 같은 18개 프로그램(임베딩 + 16층 + 읽기); time 행은 호스트가 스텝마다 쓴다
+- 검증: tiny에서 한 스텝 v_t와 8스텝 청크가 참조(`denoise_step`/`sample_actions`)와
+  **코사인 ≥ 0.999**, 실사이즈 18개 프로그램 + 크로스 8층 fit
+
+### 완료: 호스트 전처리와 정책 드라이버
+- `resize_with_pad` (lerobot의 좌·상 패딩 bilinear, 오라클이 비트 단위 검증), `prepare_images`
+  의 [-1,1] 스케일, `Policy.actions`: 관측 하나가 들어오면 카메라마다 타워+connector,
+  compose, 텍스트 스택, 크로스 재투영(접두부 길이마다 한 번), 10 스텝의 Euler를 돌려 청크를
+  낸다 -- 언어 토큰·패드와 state는 lerobot 프로세서 파이프라인(토크나이저, state 정규화)의
+  것
+- 검증: tiny 전체 파이프라인(타워→connector→prefix→텍스트 스택→익스퍼트→8스텝)이
+  `Reference.sample_actions`와 행마다 **코사인 ≥ 0.999** (상대오차 1%), 전처리 규칙 테스트
+
+### 다음: 엔진 통합
+- 보드 백엔드 위의 정책 루프 (lerobot의 `select_action`처럼 액션 큐의 `n_action_steps`),
+  엔진/채팅 경로의 검증 통합
 
 ## 7. 검증과 테스트
 
-- 오라클: `HF_HUB_OFFLINE=1 .venv/bin/python tools/smolvla_hf.py` -- ALL PASS (47 checks)
-- 테스트 47개 (녹색): 참조 14 + 계획 9 + 이미지 5 + 타워 4 + prefix 2 + 형식
-  (`tests/test_smolvla{,_plan,_image,_tower,_prefix}.py`) -- 체크포인트 없이 handmade
-  tiny 모델로, 실체크포인트 검증은 오라클이 담당
+- 오라클: `HF_HUB_OFFLINE=1 .venv/bin/python tools/smolvla_hf.py` -- ALL PASS (52 checks)
+- 테스트 41개 (녹색): 참조 14 + 계획 9 + 이미지 5 + 타워 4 + prefix 2 + 텍스트 2 + 익스퍼트 3
+  + 정책 2 (`tests/test_smolvla{,_plan,_image,_tower,_prefix,_text,_expert,_policy}.py`) --
+  체크포인트 없이 handmade tiny 모델로, 실체크포인트 검증은 오라클이 담당
 - 규칙: 장치 측은 양자화된 W+A 골든과 대조 (기존 모델들의 `tools/validate.py` 체계),
   fp32 참조와의 거리는 양자화 비용
 
