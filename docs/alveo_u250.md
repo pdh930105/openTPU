@@ -41,7 +41,7 @@ answers its identity in SAFE (`GOV_REG` 0).
 | Card memory | 64 GiB (`channel_bytes` 8 GiB, CAW 26), `AW` 36 |
 | MIG | one 512-bit AXI4 port a DIMM, 300 MHz, AXI address 34 bits |
 | DIMM map | C0 SLR0, C1 SLR1, C2 SLR2, C3 SLR3 (one a die) |
-| Core | 100 MHz for development; 120 or 150 later (an even divide of the 1200 MHz VCO) |
+| Core | 100 MHz development image, 150 MHz image built (`_150`, WNS +0.028 ns); 120/150 are an even divide of the 1200 MHz VCO |
 
 The address space is the BCU1525 WG one with the DIMMs' size doubled: a virtual channel is 8 GiB,
 the host's DMA reaches channel `j` at `j x 8 GiB`, and the top interleaves it into the DIMM's 16
@@ -176,6 +176,9 @@ Measured on the card (2026-12-01, the first image of section 7; LFM2.5-230M's in
 2048-token KV): decode **251 tok/s** (device; 0.40 Mcycles a token at 100 MHz), prefill ~430
 tok/s (device) and a 0.1 s TTFT once the image is cached. `otpu-selftest --model lfm2` (its model stage: the card against the ISA
 simulator with the bitstream's own configuration) gives the same tokens token for token.
+[`Alveo_test.md`](../Alveo_test.md) has the full table: eleven model/format rows (five models:
+LFM2.5-230M, Qwen3-0.6B, Qwen3.5-0.8B, LFM2-2.6B, Qwen3.5-2B) at 100 MHz and 150 MHz, with the
+effective DRAM bandwidth and the comparison against the production card's `README.md` numbers.
 
 ## 7. State
 
@@ -203,14 +206,25 @@ One memory-map bug turned up in the first image. `bd_wg.tcl` assigned the MIG's 
 with a literal `8G` (the BCU1525's DIMM), so the MIG decoded only the lower half of each 8 GiB
 channel: host reads and writes past channel byte 4 GiB hung, which is what the self-test's `addr`
 stage and `otpu-diag --only mem` reported. The segment is `DIMM_GIB` now (16 GiB at WG_CAW 26, all
-of each 16 GB DIMM): `make bit` produces the image above with it, whose `addr` stage covers all
-8 GiB a channel once it is loaded. The measurements of section 6 are from the first image, whose
-first 4 GiB a channel hold the model; the new image still has to be loaded and its memory map
-walked (`otpu-diag --only mem`, the `addr` stage).
+of each 16 GB DIMM): `make bit` produces the image above with it.
+
+The new image was loaded over JTAG on 2026-12-01 (volatile, `DONE` per SLR `1 1 1 1`) and its
+memory map is verified on the card: the scrub passes, a tag at 0 and 4 GiB of all eight channels
+reads back its own value, and the whole walk shows no aliasing. The 16 GB DIMMs' upper halves are
+live. Section 6's chat numbers are from the first image; the model tables of `Alveo_test.md` are
+from the new one.
+
+A 150 MHz image is built and has run: `build/vivado_alveo_u250_wg_150`, `CORE_MHZ=150`, WNS
++0.028 ns / WHS +0.009 ns, `otpu.bit` 60,405,723 B (`otpu.mcs` at `0x01002000`). `core_clk` closes
+at 187.3 MHz; `acc_clk` is the tight one at 153.1 MHz (slack 0.134 ns), so 160 MHz and above need
+work on that domain. On the card, decode moves 1.01-1.02x on the 2B models (DRAM-bound) and
+1.04-1.18x on the small ones, while prefill moves 1.42-1.50x: LFM2.5-230M int8 244 / 654 tok/s,
+Qwen3.5-2B int8 33.1 / 94.6, LFM2-2.6B int8 25.7 / 58.3 (decode / prefill, device).
 
 The flash still holds the Xilinx shell: the bring-up is the volatile JTAG path, which leaves the
-flash and the golden untouched. Flashing (`make program`) comes after the full memory map has been
-verified on the card.
+flash and the golden untouched. With the full memory map verified, `make program` (the MCS at
+`0x01002000`) is the persistent option; `make jtag JTAG_ARGS=--boot` or a power cycle returns the
+shell's image.
 
 ## 8. What this branch adds
 

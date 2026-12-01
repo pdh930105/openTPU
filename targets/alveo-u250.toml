@@ -12,9 +12,11 @@
 # SLR3), the DIMMs (x4 ECC RDIMMs: 72 data bits, 18 strobes, no DM, the MIG's AXI at 34 bits) and
 # the card's I/O (no LEDs, USB UART, I2C or BMC UART in the board file).
 #
-# Built and brought up (2026-12-01): the 100 MHz development image closes at WNS +0.022 ns and
-# WHS +0.009 ns and runs on the card over JTAG (docs/alveo_u250.md sections 5 and 7). The variants
-# are bcu1525-wg's: they are about the DIMMs' banks and the ISA, not the card.
+# Built and brought up (2026-12-01): the 16G-segment 100 MHz development image closes at
+# WNS +0.006 ns and WHS +0.009 ns; the 150 MHz image (`build/vivado_alveo_u250_wg_150`,
+# CORE_MHZ=150) closes at WNS +0.028 ns, acc_clk 153.1 MHz. Both run on the card over JTAG, and
+# the 64 GiB map is verified (docs/alveo_u250.md section 7, Alveo_test.md). The variants are
+# bcu1525-wg's: they are about the DIMMs' banks and the ISA, not the card.
 
 [target]
 name = "alveo-u250"
