@@ -179,6 +179,9 @@ simulator with the bitstream's own configuration) gives the same tokens token fo
 [`Alveo_test.md`](../Alveo_test.md) has the full table: eleven model/format rows (five models:
 LFM2.5-230M, Qwen3-0.6B, Qwen3.5-0.8B, LFM2-2.6B, Qwen3.5-2B) at 100 MHz and 150 MHz, with the
 effective DRAM bandwidth and the comparison against the production card's `README.md` numbers.
+It also carries the bottleneck analysis (decode is DRAM-bound at M = 1, prefill is MXU-bound at
+M = 4-8) and a ranked list of the next studies: speculative decode on the card, models resident
+in the 64 GiB, DRAM efficiency, small-model prefill bubbles, format Pareto, context scaling.
 
 ## 7. State
 
