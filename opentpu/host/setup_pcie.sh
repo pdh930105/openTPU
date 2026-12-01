@@ -222,6 +222,7 @@ do_check() {
     [[ -f $u/idVendor ]] || continue
     case "$(cat "$u/idVendor"):$(cat "$u/idProduct")" in
       0403:6014) c+=" FT232H (0403:6014, openFPGALoader -c digilent_hs2)" ;;
+      0403:6011) c+=" FT4232H (0403:6011: the Alveo U200/U250/U280/U55C USB-JTAG, hw_server)" ;;
       03fd:0008) c+=" Platform Cable USB II (03fd:0008)" ;;
       03fd:0013) c+=" Platform Cable USB II (03fd:0013, firmware not loaded)" ;;
     esac

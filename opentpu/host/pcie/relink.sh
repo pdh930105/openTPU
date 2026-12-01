@@ -120,14 +120,70 @@ relink() {  # no card after a plain rescan: retrain the ports' links, then disab
   return 1
 }
 
-rescan_cards() {  # remove the cards and rescan; when none is back, relink. 0: a card is on the bus
-  local ports b
+stale_shells() {  # the Alveo U250's stock XRT shell functions (10ee:5004 the management, 10ee:5005
+  # the user function). A JTAG load replaces the configuration behind the same devfns; the
+  # shell's functions are still enumerated until they are removed, and the rescan then builds
+  # the image's own (10ee:7028) at them. Only the pairs on a port the last rescan recorded as a
+  # card's, or -- when there is no record -- a unique pair, so a second card of the machine that
+  # XRT still drives is never touched.
+  local d b p out="" n=0
+  for d in "$pci"/devices/*; do
+    [[ "$(cat "$d/vendor" 2>/dev/null)" == 0x10ee ]] || continue
+    case "$(cat "$d/device" 2>/dev/null)" in 0x5004|0x5005) ;; *) continue ;; esac
+    b="$(basename "$d")"; p="$(port_of "$b")"
+    if [[ -s $state && -n $p ]]; then
+      grep -qw "$p" "$state" 2>/dev/null || continue
+    fi
+    out+=" $b"; n=$((n + 1))
+  done
+  if ((n > 0 && n <= 2)); then echo $out; fi      # (two functions: a unique pair)
+}
+
+fix_bridge_window() {  # the root port's memory-behind-bridge window (0x20/0x22): this host's
+  # firmware leaves it disabled (0x20 = 0x0000fff0) while it assigns the card's non-prefetchable
+  # BARs above it, and every MMIO access is then a UR (0xffffffff, DevSta UnsupReq) although the
+  # config cycles work. Widen the window to cover the card's non-prefetchable BARs.
+  local b p s e fl lo hi cb cl
+  command -v setpci >/dev/null || return 0
+  for b in $(cards); do
+    p="$(port_of "$b")"
+    [[ -n $p ]] || continue
+    [[ -f "$pci/devices/$b/resource" ]] || continue
+    lo=""; hi=""
+    while read -r s e fl; do                # "0xSTART 0xEND 0xFLAGS": bash reads 0x.. itself
+      (( (fl & 0x200) && !(fl & 0x2000) )) || continue  # memory, not prefetchable
+      (( s != 0 && s < 0x100000000 )) || continue
+      if [[ -z $lo ]] || (( s < lo )); then lo=$s; fi
+      if [[ -z $hi ]] || (( e > hi )); then hi=$e; fi
+    done < "$pci/devices/$b/resource"
+    [[ -n $lo && -n $hi ]] || continue
+    lo=$(( lo & ~0xFFFFF )); hi=$(( hi | 0xFFFFF ))
+    cb=$(( 0x$(setpci -s "$p" 20.w 2>/dev/null || echo 0000) << 16 ))
+    cl=$(( (0x$(setpci -s "$p" 22.w 2>/dev/null || echo 0000) << 16) | 0xFFFFF ))
+    if (( lo >= cb && hi <= cl )); then continue; fi
+    setpci -s "$p" 20.w=$(printf '%04x' $(( lo >> 16 ))) 22.w=$(printf '%04x' $(( hi >> 16 ))) \
+      && ok "$p: memory window $(printf '0x%08x-0x%08x' $lo $hi) (BARs of $b; was disabled)" \
+      || note "$p: could not enable the memory window for $b's BARs"
+  done
+}
+
+rescan_cards() {  # remove the cards (and a stock shell's functions) and rescan; when none is
+  # back, relink. 0: a card is on the bus
+  local ports b s drv
   ports="$(card_ports)"
   if [[ -n $ports ]]; then echo "$ports" > "$state"; fi
   hold_ports $ports
-  for b in $(cards); do note "removing $b"; remove_dev "$b"; done
+  for b in $(cards) $(stale_shells); do
+    drv="$(basename "$(readlink "$pci/devices/$b/driver" 2>/dev/null)")"
+    if [[ -n $drv && $drv != . ]]; then
+      note "$b: unbinding from $drv"
+      echo "$b" > "$pci/drivers/$drv/unbind" 2>/dev/null || true
+    fi
+    note "removing $b"; remove_dev "$b"
+  done
   rescan_bus
   if [[ -z "$(cards)" ]]; then note "no card after the rescan"; relink $ports || true; fi
   release_ports
+  fix_bridge_window
   [[ -n "$(cards)" ]]
 }

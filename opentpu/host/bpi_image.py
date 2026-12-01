@@ -83,13 +83,21 @@ def read_mcs(text: str) -> bytes:
 
 
 def load(path: str) -> tuple[bytes, str]:
-    """a .bit, .mcs or raw .bin / dump -> (bytes in bitstream order, what the file was)"""
+    """a .bit, .mcs or raw .bin / dump -> (bytes in bitstream order, what the file was)
+
+    A .mcs is in one of two orders: the BPI x16 cards' (the two bytes of every flash word swapped
+    and bit-reversed: write_cfgmem -interface BPIx16) or a SPI flash's plain one (the Alveo U250's
+    SPIx4 .mcs holds the bitstream's own bytes from 0x01002000). The sync word says which."""
     raw = open(path, "rb").read()
     if path.endswith(".bit"):
         hdr, body = read_bit(raw)
         return body, f"bit ({hdr.get('a', '?')}, part {hdr.get('b', '?')}, {hdr.get('c', '')} {hdr.get('d', '')})"
     if path.endswith(".mcs"):
-        return flash_order(read_mcs(raw.decode())), "mcs (flash order)"
+        raw = read_mcs(raw.decode())
+        fo, bo = raw.find(flash_order(SYNC)), raw.find(SYNC)
+        if bo >= 0 and (fo < 0 or bo < fo):
+            return raw, "mcs (bitstream order)"
+        return flash_order(raw), "mcs (flash order)"
     fo = raw.find(flash_order(SYNC))
     bo = raw.find(SYNC)
     if fo >= 0 and (bo < 0 or fo < bo):

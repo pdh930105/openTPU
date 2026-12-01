@@ -60,7 +60,9 @@ if {[llength $dci] != 3} {
 # each MIG's reset (core_clk) into its sys_rst: the IP synchronizes it. Through the block design's
 # pin: the register (mig_rst[d], assigned in g_dimm[d]) is not mig_rst_reg[d] after synthesis
 foreach d {0 1 2 3} {
-  set p [get_pins -quiet u_bd/mig_rst$d]
+  # Vivado 2022.1's BD wrapper names the port mig_rst[d] (a bus index); 2026.1's mig_rst<d>
+  set p [get_pins -quiet "u_bd/mig_rst?$d?"]
+  if {![llength $p]} { set p [get_pins -quiet u_bd/mig_rst$d] }
   if {[llength $p] != 1} { ::otpu::wg_fail "mig_rst: no pin u_bd/mig_rst$d" } else { set_false_path -through $p }
 }
 # the DMA gates (core_clk) into their synchronizers (xdma_aclk): one xdma_aclk period

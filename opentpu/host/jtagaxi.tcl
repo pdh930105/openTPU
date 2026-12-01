@@ -1,7 +1,10 @@
 # The Vivado side of opentpu/host/jtagaxi.py: a line protocol on stdin / stdout over one card's JTAG
 # (its FT4232H, through the hardware server on localhost:3121). Each command is one line; its answer
 # is one line "@@ OK ..." or "@@ ERR ...", other lines are Vivado's own. Addresses and data in hex.
-#   open SERIAL        the target whose name holds SERIAL (an FT4232H's serial), its xcvu9p
+#   targets            every hardware target the server has: OK <name> ...
+#   devices            the open target's devices: OK <name> ...
+#   open SERIAL [PART] the target whose name holds SERIAL (an FT4232H's serial), its PART device
+#                      (default xcvu9p*: the BCU1525; the U250's is xcu250*)
 #   prog BIT           program it (volatile), then refresh: OK <JTAG-to-AXI cores>
 #   axi                the JTAG-to-AXI cores now (after a refresh)
 #   axis               which is which: OK <AXI-Lite core> <AXI4 core or -> <their PROTOCOLs>
@@ -132,11 +135,16 @@ while {[gets stdin line] >= 0} {
   if {$cmd eq ""} continue
   if {[catch {
     switch -- $cmd {
+      targets { reply "OK [get_hw_targets]" }
+      devices { reply "OK [get_hw_devices]" }
       open {
         set t [lindex [get_hw_targets -quiet *[lindex $args 0]*] 0]
         if {$t eq ""} { error "no target *[lindex $args 0]* in [get_hw_targets]" }
         open_hw_target $t
-        set dev [lindex [get_hw_devices xcvu9p*] 0]
+        set pat xcvu9p*
+        if {[llength $args] > 1} { set pat [lindex $args 1] }
+        set dev [lindex [get_hw_devices -quiet $pat] 0]
+        if {$dev eq ""} { error "no $pat device in [get_hw_devices]" }
         current_hw_device $dev
         reply "OK $t $dev [refresh]"
       }
@@ -195,7 +203,11 @@ while {[gets stdin line] >= 0} {
       done {
         refresh_hw_device -update_hw_probes false $dev
         set o {}
-        foreach s {SLR0 SLR1 SLR2} { lappend o [get_property REGISTER.CONFIG_STATUS.$s.BIT\[14\]_DONE_PIN $dev] }
+        # every SLR the device has (the BCU1525's VU9P three, the U250's VU13P four)
+        foreach s {SLR0 SLR1 SLR2 SLR3 SLR4 SLR5 SLR6 SLR7} {
+          set p [format {REGISTER.CONFIG_STATUS.%s.BIT[14]_DONE_PIN} $s]
+          if {[catch {get_property $p $dev} v] == 0} { lappend o $v }
+        }
         reply "OK $o"
       }
       boot {

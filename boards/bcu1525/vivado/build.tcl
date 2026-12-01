@@ -24,15 +24,25 @@ set fast [expr {[info exists ::env(OTPU_FAST)] && $::env(OTPU_FAST) eq "1"}]
 if {$post_only} {
 } elseif {!$impl_only} {
   # the project's block design: otpu_bd (create_project.tcl) or otpu_bdm (create_project_mem.tcl)
-  # (not the block designs inside its IPs: the DDR4 MIG's MicroBlaze, .../ip/<ip>/bd_0/bd_*.bd)
-  set bdf [lsearch -all -inline -not -glob [get_files -filter {FILE_TYPE == "Block Designs"}] */ip/*]
+  # (not the block designs inside its IPs: the DDR4 MIG's MicroBlaze, .../ip/<ip>/bd_0/bd_*.bd);
+  # a loop, not lsearch, so the list keeps Vivado's file objects (-of_objects wants them). Fetch it
+  # twice: export_ip_user_files retires the object it was given (Vivado 2022.1's create_ip_run then
+  # rejects it, "Invalid option value ... for 'objects'").
+  proc otpu_wg_bd {} {
+    set bdf {}
+    foreach f [get_files -filter {FILE_TYPE == "Block Designs"}] {
+      if {![string match */ip/* [get_property NAME $f]]} { lappend bdf $f }
+    }
+    return $bdf
+  }
+  set bdf [otpu_wg_bd]
   if {[llength $bdf] != 1} { error "expected one block design, not '$bdf'" }
   generate_target all $bdf
   export_ip_user_files -of_objects $bdf -no_script -sync -force -quiet
   # IMAGE=wg's MIG address map (OTPU_WG_MIGMAP): the generated UI decodes edited before synthesis
   source $here/mig_map.tcl
   otpu_mig_map $out patch
-  create_ip_run $bdf
+  create_ip_run [otpu_wg_bd]
   # synth_design forks up to general.maxThreads - 1 helper processes, each with its own share of the
   # design: on a 32 GB host the VU9P top went from 8 GB (the main process) to ~19 GB with 7 of them
   if {[info exists ::env(OTPU_SYNTH_THREADS)] && $::env(OTPU_SYNTH_THREADS) ne ""} {
@@ -55,8 +65,9 @@ if {$post_only} {
   report_utilization -slr -file $out/reports/synth_util_slr.rpt
   report_timing_summary -max_paths 20 -file $out/reports/synth_timing.rpt
   # every port on its pin: the first VU9P build lost the pin constraints, and only write_bitstream's
-  # DRC (NSTD-1, UCIO-1) stopped it, after the implementation
-  if {[string match -nocase xcvu9p* [get_property PART [current_project]]]} {
+  # DRC (NSTD-1, UCIO-1) stopped it, after the implementation (the Alveo U250's too)
+  if {[string match -nocase xcvu9p* [get_property PART [current_project]]]
+      || [string match -nocase xcu250* [get_property PART [current_project]]]} {
     set nopin [get_ports -quiet -filter {PACKAGE_PIN == ""}]
     if {[llength $nopin]} { error "[llength $nopin] ports without a pin: [lrange $nopin 0 7]" }
     puts "pins: all [llength [get_ports]] ports placed"
@@ -73,18 +84,19 @@ if {$post_only} {
     }
     unset ::otpu::clk_report_only
   }
-  # IMAGE=wg at two slices, or with OTPU_WG_STOP=synth: the floorplan's pblocks and cell checks on
-  # the synthesized netlist and each pblock's share of it (bcu1525_wg_synth_check.tcl, its own scope)
+  # IMAGE=wg at two slices: the floorplan's pblocks and cell checks on the synthesized netlist and
+  # each pblock's share of it (bcu1525_wg_synth_check.tcl, its own scope; the two-slice floorplan's).
+  # The one-slice boards (the Alveo U250 too) have no such check: their floorplan is one pblock.
   set wg_stop [expr {[info exists ::env(OTPU_WG_STOP)] && $::env(OTPU_WG_STOP) eq "synth"}]
-  set wg_chk 0
+  set wg_s2 0
   if {[file exists $out/wg_params.tcl]} {
     set fh [open $out/wg_params.tcl]; set wg_txt [read $fh]; close $fh
-    set wg_chk [expr {[regexp {set WG_S 2} $wg_txt] || $wg_stop}]
+    set wg_s2 [regexp {set WG_S 2} $wg_txt]
   }
-  if {$wg_chk} { apply {{here out} { source $here/bcu1525_wg_synth_check.tcl }} $here $out }
+  if {$wg_s2} { apply {{here out} { source $here/bcu1525_wg_synth_check.tcl }} $here $out }
   close_design
-  if {$wg_chk && $wg_stop} {
-    error "stopped after the synthesis and its checks (OTPU_WG_STOP=synth): synth_1 is finished, STEP=impl (bcuwg_run.sh RESUME=1) goes on from it"
+  if {$wg_stop} {
+    error "stopped after the synthesis (OTPU_WG_STOP=synth): synth_1 is finished, STEP=impl goes on from it"
   }
   if {$synth_only} { return }
 } else {

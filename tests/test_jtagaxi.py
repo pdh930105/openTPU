@@ -128,3 +128,22 @@ def test_a_late_answer_is_not_the_next_commands():
         jt.cmd("r 10", 1.0)
     jt.q.put("OK 55")
     assert jt.cmd("r 14", 1.0) == ["55"]
+
+
+def test_open_target_takes_the_devices_part():
+    """open_target sends `open <serial> <part>` (jtagaxi.tcl opens that target and makes its part
+    current, e.g. the U250's xcu250*; * as the serial: the server's first target)."""
+    jt = object.__new__(J.JtagAxi)
+    jt.serial, jt.part = "210308A", "xcvu13p*"
+    sent = []
+
+    def cmd(line, timeout=None):
+        sent.append((line, timeout))
+        return line.split()
+    jt.cmd = cmd
+    assert jt.open_target() == ["open", "210308A", "xcvu13p*"]
+    assert jt.open_target("", None) == ["open", "*", "xcvu13p*"]
+    assert sent[0][1] == 60.0
+    # and the Tcl side reads the part, defaulting to the BCU1525's
+    tcl = (J.TCL).read_text()
+    assert "set pat xcvu9p*" in tcl and "get_hw_devices -quiet $pat" in tcl

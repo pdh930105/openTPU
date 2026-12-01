@@ -72,12 +72,18 @@ def start_hw_server(hw_server: str | None = None, log: Path | None = None) -> No
 
 
 class JtagAxi:
-    """One card by its FT4232H's serial (the JTAG target's name holds it)."""
+    """One card by its FT4232H's serial (the JTAG target's name holds it). `part` is the FPGA's
+    device-name pattern in that target (the BCU1525's xcvu9p*, the U250's xcu250*: Vivado
+    names an Alveo device after the card's part, not the raw xcvu13p)."""
 
-    def __init__(self, serial: str, vivado: str = os.environ.get("OTPU_VIVADO") or "~/.local/bin/vivado", log: Path | None = None,
-                 timeout: float = 30.0):
-        self.serial, self.timeout = serial, timeout
-        self.devname = f"bcu1525-{serial}"
+    PART, BOARD = "xcvu9p*", "bcu1525"
+
+    def __init__(self, serial: str = "", part: str = "xcvu9p*", board: str = "bcu1525",
+                 vivado: str = (os.environ.get("OTPU_VIVADO") or shutil.which("vivado")
+                                or "~/.local/bin/vivado"), log: Path | None = None,
+                 timeout: float = 30.0, do_open: bool = True):
+        self.serial, self.timeout, self.part, self.do_open = serial, timeout, part, do_open
+        self.devname = f"{board}-{serial}" if serial else board
         self.lock = threading.Lock()
         # priority sections (the guard's regulator reading, tens of small commands): the DRAM
         # transfers wait between their mr / mw commands while one is open (2026-10-26 full4:
@@ -94,7 +100,20 @@ class JtagAxi:
         self.late = 0                               # answers still to come of commands timed out
         threading.Thread(target=self._reader, daemon=True).start()
         self._answer(120.0)                         # READY: Vivado and the hardware manager up
-        self.target = self.cmd(f"open {serial}", 60.0)
+        self.target: list[str] = []
+        if do_open:
+            self.open_target()
+
+    def targets(self) -> list[str]:
+        """Every hardware target the server has (also with do_open=False)."""
+        return self.cmd("targets")
+
+    def open_target(self, serial: str | None = None, part: str | None = None) -> list[str]:
+        """Open the target `serial` names (*: the first) and make its `part` device current."""
+        self.serial = self.serial if serial is None else serial
+        self.part = self.part if part is None else part
+        self.target = self.cmd(f"open {self.serial or '*'} {self.part}", 60.0)
+        return self.target
 
     def _reader(self) -> None:
         for line in self.p.stdout:
@@ -240,9 +259,13 @@ class JtagAxi:
     def done(self) -> list[int]:
         return [int(x) for x in self.cmd("done")]
 
-    def program(self, bit: str | Path) -> int:
+    def devices(self) -> list[str]:
+        """The open target's devices (the FPGA plus anything else on its chain)."""
+        return self.cmd("devices")
+
+    def program(self, bit: str | Path, timeout: float = 600.0) -> int:
         """Volatile; returns the JTAG-to-AXI cores found after it."""
-        return int(self.cmd(f"prog {Path(bit).resolve()}", 600.0)[0])
+        return int(self.cmd(f"prog {Path(bit).resolve()}", timeout)[0])
 
     def boot(self) -> None:
         """boot_hw_device: JPROGRAM, the flash's configuration (the factory image)."""

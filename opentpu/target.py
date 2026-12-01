@@ -172,6 +172,16 @@ BOARDS = {"ypcb-00338": ["boards/ypcb-00338/otpu_native_sys.sv",
                          "boards/bcu1525/otpu_bmc_watch.sv", "boards/bcu1525/otpu_bmc_uart.sv",
                          "boards/bcu1525/otpu_bcu_gov.sv", "boards/bcu1525/otpu_axil_off.sv",
                          "boards/bcu1525/otpu_axi_off.sv",
+                         "boards/bcu1525/otpu_fpga_top_bcu_wg.sv"],
+          # the Alveo U250 at WG 8 (boards/alveo-u250, targets/alveo-u250.toml): the same top and
+          # the same bridges as the BCU1525's, with the card's ECC RDIMMs (OTPU_WG_ECC) and its
+          # I/O (no LEDs, UART or BMC: OTPU_WG_NOBMC)
+          "alveo-u250": ["mem/otpu_hbm_ch.sv", "mem/otpu_axi_rs.sv",
+                         "boards/bcu1525/otpu_mig_pair.sv", "boards/bcu1525/otpu_mig_hmux.sv",
+                         "boards/bcu1525/otpu_bcu_wg_sys.sv",
+                         "boards/bcu1525/otpu_bmc_watch.sv", "boards/bcu1525/otpu_bmc_uart.sv",
+                         "boards/bcu1525/otpu_bcu_gov.sv", "boards/bcu1525/otpu_axil_off.sv",
+                         "boards/bcu1525/otpu_axi_off.sv",
                          "boards/bcu1525/otpu_fpga_top_bcu_wg.sv"]}
 
 

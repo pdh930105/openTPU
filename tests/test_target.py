@@ -16,8 +16,9 @@ from opentpu.host.fake import FakeTransport
 from opentpu.isasim import Config, board_config
 
 # the targets at WG 8 (weight groups, the channel bridges' adapter knobs): the BCU1525 at one
-# slice (targets/bcu1525-wg.toml), at two (bcu1525-s2.toml) and two cards of those (bcu1525-x2)
-WG_TARGETS = {"bcu1525-wg", "bcu1525-s2", "bcu1525-x2"}
+# slice (targets/bcu1525-wg.toml), at two (bcu1525-s2.toml) and two cards of those (bcu1525-x2),
+# and the Alveo U250, the same one wide slice on the bigger card (targets/alveo-u250.toml)
+WG_TARGETS = {"bcu1525-wg", "bcu1525-s2", "bcu1525-x2", "alveo-u250"}
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -619,7 +620,7 @@ def test_mxu_chunk_fifo_style_from_the_target(tmp_path):
     assert '.STYLE("distributed")) u_q' in stage[:stage.index("endmodule")]
     # the staging's crossing: scoped to otpu_mxu_stage, read where a build has it
     assert (ROOT / "boards/bcu1525/constraints/otpu_mxu_stage.tcl").exists()
-    assert "set_property SCOPED_TO_REF otpu_mxu_stage [get_files $cons/otpu_mxu_stage.tcl]" in \
+    assert "set_property SCOPED_TO_REF otpu_mxu_stage [get_files $gen/otpu_mxu_stage.tcl]" in \
         (ROOT / "boards/bcu1525/vivado/create_project_wg.tcl").read_text()
     assert ".FIFO_STYLE(MXU_FIFO_STYLE)" in (ROOT / "rtl/top/otpu_slice.sv").read_text()
     for f in ("rtl/top/otpu_slice.sv", "rtl/shell/otpu_board.sv", "rtl/top/otpu_top.sv",
@@ -1003,7 +1004,7 @@ def test_dram_address_bits(tmp_path):
     BCU1525 at WG 8: AW 36, its 32 GiB as 8 virtual channels of 4 GiB (two a DIMM), the RTL's
     AW, DRAM_LOG2 and CH_LOG2 from it."""
     for n in T.names():
-        if n not in ("bcu1525-wg", "bcu1525-s2", "bcu1525-x2"):
+        if n not in WG_TARGETS:
             assert T.config(n).AW == 32 and "AW" not in T.rtl_params(n), n
     # (the BCU1525 at two slices: 16 GiB a slice, 8 virtual channels of 2 GiB, AW 36 as one's)
     t2 = T.load("bcu1525-s2")
@@ -1018,6 +1019,13 @@ def test_dram_address_bits(tmp_path):
     p = T.rtl_params(t)
     assert (p["AW"], p["DRAM_LOG2"], p["CH_LOG2"], p["NCH"]) == (36, 35, 32, 8)
     assert p["ARCH_HASH"] == T.arch_hash(c) != T.arch_hash(dataclasses.replace(c, AW=37))
+    # the Alveo U250: 64 GiB a slice, 8 virtual channels of 8 GiB (two a 16 GB DIMM), AW 36
+    u = T.config("alveo-u250")
+    assert (u.AW, u.DRAM_BYTES) == (36, 1 << 36)
+    tu = T.load("alveo-u250")
+    assert (tu.platform["channels_per_slice"], tu.platform["channel_bytes"]) == (8, 1 << 33)
+    pu = T.rtl_params(tu)
+    assert (pu["AW"], pu["DRAM_LOG2"], pu["CH_LOG2"], pu["NCH"]) == (36, 36, 33, 8)
     assert T.arch_hash(dataclasses.replace(c, AW=32)) != T.arch_hash(c)
     # at 32 the field is not hashed: a Config without it hashes the same
     card = T.config("ypcb-00338")

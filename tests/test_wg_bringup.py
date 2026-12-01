@@ -193,9 +193,10 @@ class TripGuard:
     RUN (no heartbeat); tripped once a GO would wait on RESUME (the die above it), so go_cool
     fails at once instead of retrying for 30 minutes."""
 
-    def __init__(self, t, csv=None):
+    def __init__(self, t, csv=None, use_bmc=True):
         self.t = getattr(t, "pcie", t)                               # (up's Card)
         self.csv, self.booted, self.reg, self.errors, self.stops = csv, False, {}, [], []
+        self.use_bmc = use_bmc
 
     @property
     def tripped(self):
@@ -309,6 +310,26 @@ def test_up_closes_the_card_when_jtag_does_not_open(tmp_path, monkeypatch):
     with pytest.raises(OSError, match="no hw_server target"):
         W.main(["up", "--out", str(tmp_path), "--serial", "S", "--mem", "none", "--no-selftest"])
     assert closed == [1]
+
+
+def test_up_takes_the_part_and_board_for_jtag(tmp_path, monkeypatch):
+    """--part / --board choose the JTAG target's device and card name (the Alveo U250's
+    xcu250* / alveo-u250, not the BCU1525's defaults)."""
+    t = FakeWg()
+    seen = {}
+
+    def stop(serial, **kw):
+        seen.update(kw)
+        raise OSError("stop")
+    monkeypatch.setattr(W.signal, "signal", lambda *a: None)
+    import opentpu.host.board as board
+    import opentpu.host.jtagaxi as jtagaxi
+    monkeypatch.setattr(board, "XdmaTransport", lambda dev, dma=False: t)
+    monkeypatch.setattr(jtagaxi, "JtagAxi", stop)
+    with pytest.raises(OSError, match="stop"):
+        W.main(["up", "--out", str(tmp_path), "--serial", "S", "--mem", "none",
+                "--no-selftest", "--part", "xcu250*", "--board", "alveo-u250"])
+    assert seen["part"] == "xcu250*" and seen["board"] == "alveo-u250"
 
 
 def test_no_jtag_no_mon_or_boot():

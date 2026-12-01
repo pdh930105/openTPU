@@ -51,8 +51,33 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import bcu_fp                                      # noqa: E402
 
 TARGET = "bcu1525-wg"
-TARGETS = ("bcu1525-wg", "bcu1525-s2", "bcu1525-x2")
+TARGETS = ("bcu1525-wg", "bcu1525-s2", "bcu1525-x2", "alveo-u250")
 VCO_MHZ = 1200                                     # bd_wg.tcl's clock wizard
+
+# The cards (the targets' [platform] board). dimm_slr: DIMM C0 .. C3's SLRs (rly_for's, the
+# floorplan's); slrs: --slr's; part (create_project_wg.tcl's PART); cons: the constraint
+# directory (gen_wg_pins.py's and create_project_wg.tcl's); xdc: the board's constraint files'
+# prefix (WG_XDC: <xdc>_wg_pins.xdc, _wg_clocks.xdc, _wg_floorplan.tcl, _wg_top.tcl); top: the
+# RTL top; the MIG's DIMM (bd_wg.tcl's MIG_CFG) and its AXI address width (the same as the top's
+# MAW: make_wg checks it); nslr: the part's SLRs (the top's DCIRESETs, OTPU_WG_SLRS). no_bmc: the
+# card has no LEDs, USB UART or BMC UART (OTPU_WG_NOBMC).
+BOARDS = {
+    # the VCU1525 (BCU1525): VU9P, three SLRs; C1 and C2 in SLR1 with PCIe; four 8 GB UDIMMs
+    "bcu1525-wg": dict(part="xcvu9p-fsgd2104-2L-e", cons="boards/bcu1525/constraints",
+                       xdc="bcu1525", top="otpu_fpga_top_bcu_wg", dimm_slr=(0, 1, 1, 2), slrs=(0, 1, 2),
+                       nslr=3, mcs_addr="0x0",
+                       mig=dict(mem_type="UDIMMs", mem_part="MTA8ATF1G64AZ-2G3",
+                                data_w=64, dm="DM_NO_DBI", ecc="false", axi_aw=33),
+                       no_bmc=False),
+    # the Alveo U250: VU13P, four SLRs, one DIMM each (C0 SLR0, C1 SLR1, C2 SLR2, C3 SLR3);
+    # four 16 GB x4 ECC RDIMMs (72 data bits, no DM), the MIG's AXI at 34 bits
+    "alveo-u250": dict(part="xcu250-figd2104-2L-e", cons="boards/alveo-u250/constraints",
+                       xdc="alveo_u250", top="otpu_fpga_top_bcu_wg", dimm_slr=(0, 1, 2, 3), slrs=(0, 1, 2, 3),
+                       nslr=4, mcs_addr="0x01002000",
+                       mig=dict(mem_type="RDIMMs", mem_part="MTA18ASF2G72PZ-2G3",
+                                data_w=72, dm="NONE", ecc="true", axi_aw=34),
+                       no_bmc=True),
+}
 
 
 def core_khz(mhz: float) -> int:
@@ -63,23 +88,21 @@ def core_khz(mhz: float) -> int:
     return round(VCO_MHZ * 1000 / div)
 
 
-DIMM_SLR = (0, 1, 1, 2)                            # C0 .. C3
-
-
-def rly_for(slr: int) -> list[int]:
+def rly_for(slr: int, dimm_slr: tuple[int, ...] = (0, 1, 1, 2)) -> list[int]:
     """Each DIMM's bridge pipelines with the slice in SLR slr."""
-    return [4 * abs(slr - d) + 1 if d != slr else 2 for d in DIMM_SLR]
+    return [4 * abs(slr - d) + 1 if d != slr else 2 for d in dimm_slr]
 
 
-def caw(channel_bytes: int, beat_bytes: int, s: int = 1) -> int:
+def caw(channel_bytes: int, beat_bytes: int, s: int = 1, axi_aw: int = 33) -> int:
     """The channels' beat address bits: 22 (512 MiB a channel) .. 25 (4 GiB, all of an 8 GB DIMM's
-    half; 26, 16 GB DIMMs, needs another MIG part and its AXI at 34 bits: bd_wg.tcl). At s 2 a
-    DIMM holds four: 22 .. 24."""
+    half; 26, 16 GB DIMMs, needs a MIG whose AXI is 34 bits: bd_wg.tcl, the U250). At s 2 a
+    DIMM holds four: one bit fewer. The cap is the MIG's AXI address width less the byte offset
+    and the channel's bit (2 s channels a DIMM)."""
     n = (channel_bytes // beat_bytes - 1).bit_length()
-    top = 26 - s
+    top = axi_aw - 7 - (2 * s).bit_length() + 1
     if channel_bytes != beat_bytes << n or not 22 <= n <= top:
         raise SystemExit(f"make_wg.py: channel_bytes {channel_bytes}: 2^22 .. 2^{top} beats of "
-                         f"{beat_bytes} bytes ({2 * s} channels a DIMM)")
+                         f"{beat_bytes} bytes ({2 * s} channels a DIMM, MIG AXI {axi_aw} bits)")
     return n
 
 
@@ -95,7 +118,8 @@ def main() -> int:
     ap.add_argument("out", type=Path)
     ap.add_argument("--core-mhz", type=float)
     ap.add_argument("--set", action="append", default=[], metavar="K=V")
-    ap.add_argument("--slr", type=int, default=2, choices=(0, 1, 2))
+    ap.add_argument("--slr", type=int, default=2,
+                    help="the slice's SLR (0-2 on the BCU1525, 0-3 on the Alveo U250)")
     ap.add_argument("--rly", help="N0,N1,N2,N3 (default: --slr's)")
     ap.add_argument("--target", default=TARGET,
                     help=f"{' or '.join(TARGETS)}, or a variant ({TARGET}:bhw)")
@@ -106,6 +130,10 @@ def main() -> int:
         raise SystemExit(f"make_wg.py: --target {a.target}: {' or '.join(TARGETS)}, or a variant "
                          f"of it")
     t = T.load(a.target)
+    bd = BOARDS[t.platform["board"]]
+    if a.slr not in bd["slrs"]:
+        raise SystemExit(f"make_wg.py: --slr {a.slr}: {t.platform['board']}'s SLRs are "
+                         f"{', '.join(map(str, bd['slrs']))}")
     sets = dict(kv.split("=", 1) for kv in a.set)
     ncards = T.cards(t)
     # The compiler target is the whole machine. Build one card, including its hash, from the
@@ -124,11 +152,19 @@ def main() -> int:
         raise SystemExit(f"make_wg.py: {a.target} at S {bp['S']}: the top has one or two slices")
     mhz = a.core_mhz or float(t.platform["core_mhz"])
     khz = core_khz(mhz)
-    cw = caw(t.platform["channel_bytes"], t.platform["beat_bytes"], bp["S"])
+    mig = bd["mig"]
+    cw = caw(t.platform["channel_bytes"], t.platform["beat_bytes"], bp["S"], mig["axi_aw"])
+    # the top's MAW (otpu_fpga_top_bcu_wg: CL = CAW + 7, DL = CL + log2(2 S), MAW = max(DL, 33))
+    # must be the MIG's AXI address width: bd_wg.tcl's windows and ports take it
+    maw = max(cw + 7 + (2 * bp["S"]).bit_length() - 1, 33)
+    if maw != mig["axi_aw"]:
+        raise SystemExit(f"make_wg.py: CAW {cw} at S {bp['S']} gives MAW {maw}, the MIG's AXI "
+                         f"{mig['axi_aw']} bits")
     if bp["S"] == 1:
         if a.plan:
             raise SystemExit(f"make_wg.py: --plan is bcu1525-s2's (two slices), {a.target} has one")
-        r = rly([int(n) for n in a.rly.split(",")] if a.rly else rly_for(a.slr), bp["NCH"])
+        r = rly([int(n) for n in a.rly.split(",")] if a.rly else rly_for(a.slr, bd["dimm_slr"]),
+                bp["NCH"])
         slrs, dmap, fp = (a.slr,), 0xE4, ""
     else:
         if a.rly or a.slr != 2:
@@ -142,9 +178,12 @@ def main() -> int:
         "// written by boards/bcu1525/scripts/make_wg.py\n"
         "`ifndef OTPU_BCU_WG_DEFINES\n`define OTPU_BCU_WG_DEFINES\n"
         f"{BM.board_defines(bp)}`define OTPU_WG_CAW {cw}\n`define OTPU_WG_BHW {bhw}\n"
-        f"`define OTPU_WG_S {bp['S']}\n`define OTPU_WG_DMAP 8'h{dmap:02X}\n"
+        f"`define OTPU_WG_S {bp['S']}\n`define OTPU_WG_SLRS {bd['nslr']}\n"
+        f"`define OTPU_WG_DMAP 8'h{dmap:02X}\n"
+        + ("`define OTPU_WG_ECC\n" if mig["data_w"] == 72 else "")
+        + ("`define OTPU_WG_NOBMC\n" if bd["no_bmc"] else "")
         # the image's identity for the governor (answered in SAFE: otpu_bcu_gov's IMAGE words)
-        f"`define OTPU_WG_PLATFORM {int(bp['PLATFORM'])}\n"
+        + f"`define OTPU_WG_PLATFORM {int(bp['PLATFORM'])}\n"
         f"`define OTPU_WG_CFG_HASH 32'h{bp['ARCH_HASH']:08X}\n"
         f"`define OTPU_WG_BUILD_ID 32'h{bp['BUILD_ID']:08X}\n`endif\n")
     if ncards > 1:
@@ -157,7 +196,15 @@ def main() -> int:
         f"set CORE_MHZ {mhz:g}\nset CORE_KHZ {khz}\nset RLY {r:0{rw // 4}x}\nset WG_SLR {slrs[0]}\n"
         f"set WG_S {bp['S']}\nset WG_SLRS [list {' '.join(map(str, slrs))}]\nset WG_PLAN {fp or '-'}\n"
         f"set WG_DMAP {dmap:02X}\nset WG_CAW {cw}\n"
-        f"set BUILD_ID {bp['BUILD_ID']:08x}\nset ARCH_HASH {bp['ARCH_HASH']:08x}\n"
+        + f"set WG_PART {bd['part']}\nset WG_CONS {bd['cons']}\nset WG_XDC {bd['xdc']}\n"
+        + f"set WG_TOP {bd['top']}\n"
+        + f"set WG_BOARD {t.platform['board']}\nset WG_MAW {mig['axi_aw']}\n"
+        + f"set WG_MEM_TYPE {mig['mem_type']}\nset WG_MEM_PART {mig['mem_part']}\n"
+        + f"set WG_DATA_W {mig['data_w']}\nset WG_DM {mig['dm']}\nset WG_ECC {mig['ecc']}\n"
+        # where the shell bitstream goes in the configuration flash: the BCU1525's at 0, the
+        # Alveo U250's behind the write-protected golden at 0x01002000 (XRT's guard address)
+        + f"set WG_MCS_ADDR {bd['mcs_addr']}\n"
+        + f"set BUILD_ID {bp['BUILD_ID']:08x}\nset ARCH_HASH {bp['ARCH_HASH']:08x}\n"
         f"set WG_NCARDS {ncards}\n"
         f"set RTL [list {rtl}]\n")
     where = (f"slice in SLR{slrs[0]}" if bp["S"] == 1 else

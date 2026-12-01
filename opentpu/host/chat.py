@@ -1112,8 +1112,12 @@ def main(argv=None):
                          f"continues a chat's text instead of answering it. Chat with its "
                          f"instruct checkpoint ({(it or ['-it, -Instruct'])[0]}), or --raw to "
                          f"feed the turns' text as is")
-    tokenizer = load_tokenizer(path)        # (on a thread, while the model loads)
+    # the spec's import (dataclasses, the model modules) must finish before the tokenizer thread
+    # starts importing transformers: a module imported on one thread while the other imports a
+    # module it needs (typing, numpy) can see it half-initialized and fail (Python's import lock
+    # is per module, not per import chain)
     spec = load_spec(path)
+    tokenizer = load_tokenizer(path)        # (on a thread, while the model loads)
     wformat = FM.auto(spec, a.wformat)
     streams = ST.streams(spec)          # a MoE: its experts streamed (opentpu/host/streamed.py)
     if streams:

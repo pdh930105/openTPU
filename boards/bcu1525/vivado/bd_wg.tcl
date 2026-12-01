@@ -13,7 +13,8 @@
 #   M_AXI_CTL     AXI4-Lite master -> the accelerator's control registers (BAR0 0x00000, core_clk)
 #   M_AXI_GOV     AXI4-Lite master -> the thermal governor (otpu_bcu_gov, BAR0 0x10000, core_clk)
 #   M_AXI_BMC     AXI4-Lite master -> the BMC's UART bridge (otpu_bmc_uart, BAR0 0x20000, core_clk)
-#                 (the SYSMON at BAR0 0x30000 inside; no DIMM CSRs: the MIGs have none without ECC)
+#                 (the SYSMON at BAR0 0x30000 and, with ECC, the four MIGs' control/status
+#                 registers at 0x40000 + d x 0x10000, inside)
 #   M_AXI_DMA<d>  AXI4 masters, 512 bits, no IDs, 64-bit addresses, xdma_aclk: XDMA's DMA (and
 #                 jtag_axi_1's) for DIMM slot d, card addresses d x W .. (W = 2^(WG_CAW + 7 + WG_S):
 #                 1 GiB at WG_CAW 22, 8 GiB at 25 (WG_S 2: 24); the top gates it, permutes the
@@ -77,11 +78,20 @@ set XDMA_HZ [expr {$XDMA_MHZ * 1000000}]
 # a DIMM's window of the card's DMA addresses (2 x WG_S channels of 2^(WG_CAW + 7) bytes), in GiB
 if {![info exists WG_CAW]} { set WG_CAW 22 }
 if {![info exists WG_S]} { set WG_S 1 }
-if {$WG_S ni {1 2} || $WG_CAW ni {22 23 24 25} || $WG_CAW + $WG_S > 26} {
-  error "bd_wg.tcl: WG_S $WG_S, WG_CAW $WG_CAW: an 8 GB DIMM holds 2 x WG_S channels of 2^(WG_CAW + 7) bytes (WG_CAW 22 .. 26 - WG_S)"
+# the MIG's DIMM and AXI address width (wg_params.tcl: make_wg.py's board table; the defaults
+# are the BCU1525's four 8 GB UDIMMs at a 33-bit AXI)
+if {![info exists WG_MAW]} { set WG_MAW 33 }
+if {![info exists WG_MEM_TYPE]} { set WG_MEM_TYPE UDIMMs }
+if {![info exists WG_MEM_PART]} { set WG_MEM_PART MTA8ATF1G64AZ-2G3 }
+if {![info exists WG_DATA_W]} { set WG_DATA_W 64 }
+if {![info exists WG_DM]} { set WG_DM DM_NO_DBI }
+if {![info exists WG_ECC]} { set WG_ECC false }
+if {$WG_S ni {1 2} || $WG_CAW ni {22 23 24 25 26} || $WG_CAW + $WG_S > $WG_MAW - 7} {
+  error "bd_wg.tcl: WG_S $WG_S, WG_CAW $WG_CAW, WG_MAW $WG_MAW: a DIMM holds 2 x WG_S channels of 2^(WG_CAW + 7) bytes at the MIG's AXI (WG_CAW 22 .. WG_MAW - 7 - WG_S)"
 }
 set DIMM_GIB [expr {1 << ($WG_CAW - 23 + $WG_S)}]
-set bd_vu9p [string match -nocase xcvu9p* [get_property PART [current_project]]]
+set bd_gt_sel [expr {[string match -nocase xcvu9p* [get_property PART [current_project]]]
+                       || [string match -nocase xcu250* [get_property PART [current_project]]]}]
 puts "bd_wg: core_clk $CORE_HZ Hz (divide $CORE_DIV), acc_clk2x $CLK2X_HZ, aclk $ACLK_HZ; Gen3 x$PCIE_LANES, $AXI_BITS bits"
 
 # ------------------------------------------------------------------ external ports
@@ -130,19 +140,19 @@ foreach d {0 1 2 3} {
   lappend dmas M_AXI_DMA$d
   # the slaves: AXI4 without the optional signals (the top ties AxSIZE / AxBURST: full-width INCR)
   set h [create_bd_intf_port -mode Slave -vlnv xilinx.com:interface:aximm_rtl:1.0 S_AXI_H$d]
-  set_property -dict [list CONFIG.PROTOCOL AXI4 CONFIG.DATA_WIDTH $AXI_BITS CONFIG.ADDR_WIDTH 33 \
+  set_property -dict [list CONFIG.PROTOCOL AXI4 CONFIG.DATA_WIDTH $AXI_BITS CONFIG.ADDR_WIDTH $WG_MAW \
     CONFIG.ID_WIDTH 0 CONFIG.HAS_LOCK 0 CONFIG.HAS_PROT 0 CONFIG.HAS_CACHE 0 CONFIG.HAS_QOS 0 \
     CONFIG.HAS_REGION 0 CONFIG.FREQ_HZ $XDMA_HZ] $h
   lappend hosts S_AXI_H$d
   # sc_h<d>'s master: the host's DMA at aclk, full-width INCR (the hmux has no AxSIZE / AxBURST)
   set hm [create_bd_intf_port -mode Master -vlnv xilinx.com:interface:aximm_rtl:1.0 M_AXI_H$d]
-  set_property -dict [list CONFIG.PROTOCOL AXI4 CONFIG.DATA_WIDTH 512 CONFIG.ADDR_WIDTH 33 \
+  set_property -dict [list CONFIG.PROTOCOL AXI4 CONFIG.DATA_WIDTH 512 CONFIG.ADDR_WIDTH $WG_MAW \
     CONFIG.ID_WIDTH 0 CONFIG.HAS_BURST 0 CONFIG.HAS_LOCK 0 CONFIG.HAS_PROT 0 CONFIG.HAS_CACHE 0 \
     CONFIG.HAS_QOS 0 CONFIG.HAS_REGION 0 CONFIG.SUPPORTS_NARROW_BURST 0 \
     CONFIG.FREQ_HZ $ACLK_HZ] $hm
   lappend hms M_AXI_H$d
   set p [create_bd_intf_port -mode Slave -vlnv xilinx.com:interface:aximm_rtl:1.0 S_AXI_P$d]
-  set_property -dict [list CONFIG.PROTOCOL AXI4 CONFIG.DATA_WIDTH 512 CONFIG.ADDR_WIDTH 33 \
+  set_property -dict [list CONFIG.PROTOCOL AXI4 CONFIG.DATA_WIDTH 512 CONFIG.ADDR_WIDTH $WG_MAW \
     CONFIG.ID_WIDTH 4 CONFIG.HAS_LOCK 0 CONFIG.HAS_PROT 0 CONFIG.HAS_CACHE 0 CONFIG.HAS_QOS 0 \
     CONFIG.HAS_REGION 0 CONFIG.FREQ_HZ $ACLK_HZ] $p
   lappend pairs S_AXI_P$d
@@ -230,7 +240,7 @@ set cfg [list \
   CONFIG.xdma_axi_intf_mm {AXI_Memory_Mapped} \
   CONFIG.plltype {QPLL1} \
 ]
-if {$bd_vu9p} { lappend cfg CONFIG.en_gt_selection {true} CONFIG.select_quad {GTY_Quad_227} }
+if {$bd_gt_sel} { lappend cfg CONFIG.en_gt_selection {true} CONFIG.select_quad {GTY_Quad_227} }
 set_property -dict $cfg $xdma
 connect_bd_net [get_bd_pins refclk_buf/IBUF_DS_ODIV2] [get_bd_pins xdma_0/sys_clk]
 connect_bd_net [get_bd_pins refclk_buf/IBUF_OUT] [get_bd_pins xdma_0/sys_clk_gt]
@@ -263,15 +273,16 @@ foreach d {0 1 2 3} {
 # ECC, CL 17 / CWL 12; AXI4 512 bits (one 64-byte burst a beat), ROW_COLUMN_BANK (the banks below
 # the column: a stream's bursts rotate over the bank groups); the DIMMs' pins on the top's
 # constraints (bcu1525_wg_pins.xdc). Probed on C0's pins on its own (the IP's example design,
-# placed and routed clean, 2026-10-27). AxiAddressWidth 33: the DIMM's 8 GB, both channels at WG_CAW 25
-# (16 GB DIMMs would take a 2-rank or x4 part and 34 bits: later work).
+# placed and routed clean, 2026-10-27). AxiAddressWidth 33 at the BCU1525: the DIMM's 8 GB, both
+# channels at WG_CAW 25; the Alveo U250's 16 GB x4 ECC RDIMMs take 34 (WG_MAW, WG_CAW 26), and its
+# memory segment is DIMM_GIB GiB (below), not the BCU1525's 8.
 set MIG_CFG [list \
   CONFIG.C0.DDR4_TimePeriod 833 CONFIG.C0.DDR4_InputClockPeriod 3332 \
-  CONFIG.C0.DDR4_MemoryType UDIMMs CONFIG.C0.DDR4_MemoryPart MTA8ATF1G64AZ-2G3 \
-  CONFIG.C0.DDR4_DataWidth 64 CONFIG.C0.DDR4_DataMask DM_NO_DBI CONFIG.C0.DDR4_Ecc false \
+  CONFIG.C0.DDR4_MemoryType $WG_MEM_TYPE CONFIG.C0.DDR4_MemoryPart $WG_MEM_PART \
+  CONFIG.C0.DDR4_DataWidth $WG_DATA_W CONFIG.C0.DDR4_DataMask $WG_DM CONFIG.C0.DDR4_Ecc $WG_ECC \
   CONFIG.C0.DDR4_CasLatency 17 CONFIG.C0.DDR4_CasWriteLatency 12 \
   CONFIG.C0.DDR4_AxiSelection true CONFIG.C0.DDR4_AxiDataWidth 512 \
-  CONFIG.C0.DDR4_AxiAddressWidth 33 CONFIG.C0.DDR4_AxiIDWidth 4 \
+  CONFIG.C0.DDR4_AxiAddressWidth $WG_MAW CONFIG.C0.DDR4_AxiIDWidth 4 \
   CONFIG.C0.DDR4_Mem_Add_Map ROW_COLUMN_BANK]
 # OTPU_WG_MIGRD s62 (run_vivado.sh WG_MIGRD, vivado/mig_map.tcl): ORDERING Strict, with the read
 # channel's FIFOs deeper, for more reads in flight than the user interface's read buffer's 32
@@ -306,9 +317,10 @@ foreach d {0 1 2 3} {
   set mig [create_bd_cell -type ip -vlnv [ip_vlnv ddr4] ddr4_$d]
   set_property -dict [concat $MIG_CFG [list CONFIG.System_Clock \
     [expr {$d == 1 ? "No_Buffer" : "Differential"}]]] $mig
-  foreach {k want} [list C0.DDR4_TimePeriod 833 C0.DDR4_MemoryType UDIMMs C0.DDR4_AxiDataWidth 512 \
-                      C0.DDR4_DataMask DM_NO_DBI C0.DDR4_Mem_Add_Map ROW_COLUMN_BANK \
-                      C0.DDR4_Ordering $MIG_ORD] {
+  foreach {k want} [list C0.DDR4_TimePeriod 833 C0.DDR4_MemoryType $WG_MEM_TYPE \
+                      C0.DDR4_AxiDataWidth 512 C0.DDR4_DataWidth $WG_DATA_W \
+                      C0.DDR4_DataMask $WG_DM C0.DDR4_Ecc $WG_ECC C0.DDR4_AxiAddressWidth $WG_MAW \
+                      C0.DDR4_Mem_Add_Map ROW_COLUMN_BANK C0.DDR4_Ordering $MIG_ORD] {
     set got [get_property CONFIG.$k $mig]
     if {$got ne $want} { error "ddr4_$d: $k is $got, expected $want" }
   }
@@ -330,7 +342,7 @@ foreach d {0 1 2 3} {
   # cycle. Its slave side in reset with sc_rstn<d>; its master side through rst_cc<d> (ui_clk):
   # sc_rstn<d> (active low) or the MIG's ui_clk_sync_rst (active high, read-only: checked below)
   set cc [create_bd_cell -type ip -vlnv [ip_vlnv axi_clock_converter] cc_mem$d]
-  set_property -dict [list CONFIG.PROTOCOL {AXI4} CONFIG.DATA_WIDTH {512} CONFIG.ADDR_WIDTH {33} \
+  set_property -dict [list CONFIG.PROTOCOL {AXI4} CONFIG.DATA_WIDTH {512} CONFIG.ADDR_WIDTH $WG_MAW \
     CONFIG.ID_WIDTH {4} CONFIG.ACLK_ASYNC {1} CONFIG.SYNCHRONIZATION_STAGES {3}] $cc
   create_bd_cell -type ip -vlnv [ip_vlnv proc_sys_reset] rst_cc$d
   connect_bd_net [get_bd_pins ddr4_$d/c0_ddr4_ui_clk] [get_bd_pins rst_cc$d/slowest_sync_clk]
@@ -342,7 +354,7 @@ foreach d {0 1 2 3} {
   connect_bd_net [get_bd_pins rst_cc$d/peripheral_aresetn] [get_bd_pins cc_mem$d/m_axi_aresetn]
   if {$PRS} {
     set rs [create_bd_cell -type ip -vlnv [ip_vlnv axi_register_slice] rs_p$d]
-    set_property -dict [list CONFIG.PROTOCOL {AXI4} CONFIG.DATA_WIDTH {512} CONFIG.ADDR_WIDTH {33} \
+    set_property -dict [list CONFIG.PROTOCOL {AXI4} CONFIG.DATA_WIDTH {512} CONFIG.ADDR_WIDTH $WG_MAW \
       CONFIG.ID_WIDTH {4} CONFIG.REG_AW {1} CONFIG.REG_AR {1} CONFIG.REG_W {0} CONFIG.REG_R {1} \
       CONFIG.REG_B {1}] $rs
     foreach {k want} {REG_AW 1 REG_AR 1 REG_W 0 REG_R 1 REG_B 1 ID_WIDTH 4} {
@@ -358,6 +370,21 @@ foreach d {0 1 2 3} {
     connect_bd_intf_net [get_bd_intf_ports S_AXI_P$d] [get_bd_intf_pins cc_mem$d/S_AXI]
   }
   connect_bd_intf_net [get_bd_intf_pins cc_mem$d/M_AXI] [get_bd_intf_pins ddr4_$d/C0_DDR4_S_AXI]
+  # ECC (the U250's RDIMMs): the MIG's AXI4-Lite control/status registers (C0_DDR4_S_AXI_CTRL: the
+  # ECC error counters and the scrub's), in ui_clk like C0_DDR4_S_AXI (C0_DDR4_CLOCK's
+  # ASSOCIATED_BUSIF says so): an AXI4-Lite clock converter from core_clk, its slave side through
+  # rst_core, its master side through rst_ui<d>. sc_ctl's M04 .. M07 reach it (its BAR0 range).
+  if {$WG_ECC eq "true"} {
+    set ccl [create_bd_cell -type ip -vlnv [ip_vlnv axi_clock_converter] cc_ctrl$d]
+    set_property -dict [list CONFIG.PROTOCOL {AXI4LITE} CONFIG.ADDR_WIDTH {32} \
+      CONFIG.DATA_WIDTH {32} CONFIG.ACLK_ASYNC {1} CONFIG.SYNCHRONIZATION_STAGES {3}] $ccl
+    connect_bd_net [get_bd_pins clk_wiz_0/core_clk] [get_bd_pins cc_ctrl$d/s_axi_aclk]
+    connect_bd_net [get_bd_pins rst_core/peripheral_aresetn] [get_bd_pins cc_ctrl$d/s_axi_aresetn]
+    connect_bd_net [get_bd_pins ddr4_$d/c0_ddr4_ui_clk] [get_bd_pins cc_ctrl$d/m_axi_aclk]
+    connect_bd_net [get_bd_pins rst_ui$d/peripheral_aresetn] [get_bd_pins cc_ctrl$d/m_axi_aresetn]
+    connect_bd_intf_net [get_bd_intf_pins cc_ctrl$d/M_AXI] \
+      [get_bd_intf_pins ddr4_$d/C0_DDR4_S_AXI_CTRL]
+  }
   # the host's DMA (xdma_aclk, XDMA's width) out at aclk, 512 bits, to the top's hmux
   set sch [create_bd_cell -type ip -vlnv [ip_vlnv smartconnect] sc_h$d]
   set_property -dict [list CONFIG.NUM_SI {1} CONFIG.NUM_MI {1} CONFIG.NUM_CLKS {2}] $sch
@@ -367,7 +394,7 @@ foreach d {0 1 2 3} {
   connect_bd_intf_net [get_bd_intf_ports S_AXI_H$d] [get_bd_intf_pins sc_h$d/S00_AXI]
   if {$d in $HRS} {
     set rs [create_bd_cell -type ip -vlnv [ip_vlnv axi_register_slice] rs_h$d]
-    set_property -dict [list CONFIG.PROTOCOL {AXI4} CONFIG.DATA_WIDTH {512} CONFIG.ADDR_WIDTH {33} \
+    set_property -dict [list CONFIG.PROTOCOL {AXI4} CONFIG.DATA_WIDTH {512} CONFIG.ADDR_WIDTH $WG_MAW \
       CONFIG.ID_WIDTH {0} CONFIG.REG_AW {15} CONFIG.REG_AR {15} CONFIG.REG_W {15} CONFIG.REG_R {15} \
       CONFIG.REG_B {15} CONFIG.NUM_SLR_CROSSINGS {1}] $rs
     foreach {k want} {REG_AW 15 REG_AR 15 REG_W 15 REG_R 15 REG_B 15 NUM_SLR_CROSSINGS 1} {
@@ -418,7 +445,8 @@ connect_bd_net [get_bd_pins sysmon/temp_out] [get_bd_ports device_temp]
 
 # ------------------------------------------------------------------ control interconnect
 set scl [create_bd_cell -type ip -vlnv [ip_vlnv smartconnect] sc_ctl]
-set_property -dict [list CONFIG.NUM_SI {2} CONFIG.NUM_MI {4} CONFIG.NUM_CLKS {2}] $scl
+set_property -dict [list CONFIG.NUM_SI {2} CONFIG.NUM_MI [expr {$WG_ECC eq "true" ? 8 : 4}] \
+  CONFIG.NUM_CLKS {2}] $scl
 connect_bd_net [get_bd_pins xdma_0/axi_aclk] [get_bd_pins sc_ctl/aclk]
 connect_bd_net [get_bd_pins clk_wiz_0/core_clk] [get_bd_pins sc_ctl/aclk1]
 connect_bd_net [get_bd_pins rst_core/peripheral_aresetn] [get_bd_pins sc_ctl/aresetn]
@@ -433,6 +461,13 @@ connect_bd_intf_net [get_bd_intf_pins sc_ctl/M00_AXI] [get_bd_intf_ports M_AXI_C
 connect_bd_intf_net [get_bd_intf_pins sc_ctl/M01_AXI] [get_bd_intf_pins sysmon/S_AXI_LITE]
 connect_bd_intf_net [get_bd_intf_pins sc_ctl/M02_AXI] [get_bd_intf_ports M_AXI_BMC]
 connect_bd_intf_net [get_bd_intf_pins sc_ctl/M03_AXI] [get_bd_intf_ports M_AXI_GOV]
+# ECC (the U250): the four MIGs' control/status registers (cc_ctrl<d>, AXI4-Lite)
+if {$WG_ECC eq "true"} {
+  foreach d {0 1 2 3} {
+    connect_bd_intf_net [get_bd_intf_pins sc_ctl/[format M%02d_AXI [expr {4 + $d}]]] \
+      [get_bd_intf_pins cc_ctrl$d/S_AXI]
+  }
+}
 
 # ------------------------------------------------------------------ address map
 # BAR0: 0x00000 the control registers, 0x10000 the governor, 0x20000 the BMC's UART bridge,
@@ -447,6 +482,13 @@ foreach lite [list [get_bd_addr_spaces xdma_0/M_AXI_LITE] [get_bd_addr_spaces jt
   assign_bd_address -offset 0x00020000 -range 64K -target_address_space $lite [get_bd_addr_segs M_AXI_BMC/Reg] -force
   assign_bd_address -offset 0x00030000 -range 64K -target_address_space $lite \
     [get_bd_addr_segs -of [get_bd_intf_pins sysmon/S_AXI_LITE]] -force
+  # the MIGs' ECC control/status registers (the U250 only; the old LiteDRAM CSRs' place)
+  if {$WG_ECC eq "true"} {
+    foreach d {0 1 2 3} {
+      assign_bd_address -offset [format 0x%05X [expr {0x40000 + $d * 0x10000}]] -range 4K \
+        -target_address_space $lite [get_bd_addr_segs -of [get_bd_intf_pins ddr4_$d/C0_DDR4_S_AXI_CTRL]] -force
+    }
+  }
 }
 foreach sp [list [get_bd_addr_spaces xdma_0/M_AXI] [get_bd_addr_spaces jtag_axi_1/Data]] {
   foreach d {0 1 2 3} {
@@ -458,9 +500,12 @@ foreach d {0 1 2 3} {
   set seg [get_bd_addr_segs -of [get_bd_intf_pins ddr4_$d/C0_DDR4_S_AXI]]
   set seg [lsearch -all -inline $seg *ADDRESS_BLOCK*]
   if {[llength $seg] != 1} { error "ddr4_$d: its memory segment is '$seg'" }
-  assign_bd_address -offset 0x0 -range 8G -target_address_space [get_bd_addr_spaces S_AXI_P$d] \
+  # the DIMM's own address space (2^(CL + log2 NC) = DIMM_GIB GiB; 8 at the BCU1525's 8 GB
+  # DIMMs, 16 at the U250's 16 GB ones). sc_h<d> decodes its MI's segment: an 8G literal here
+  # left the U250's upper half undecoded and the host's DMA above channel byte 4 GiB hung.
+  assign_bd_address -offset 0x0 -range ${DIMM_GIB}G -target_address_space [get_bd_addr_spaces S_AXI_P$d] \
     $seg -force
-  assign_bd_address -offset 0x0 -range 8G -target_address_space [get_bd_addr_spaces S_AXI_H$d] \
+  assign_bd_address -offset 0x0 -range ${DIMM_GIB}G -target_address_space [get_bd_addr_spaces S_AXI_H$d] \
     [get_bd_addr_segs M_AXI_H$d/Reg] -force
 }
 

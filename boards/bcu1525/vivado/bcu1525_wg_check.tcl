@@ -10,7 +10,23 @@ set wg_fail [expr {[info exists ::otpu::fail] ? $::otpu::fail : {}}]
 proc wg_count {ref} {
   return [llength [get_cells -quiet -hierarchical -filter "ORIG_REF_NAME == $ref || REF_NAME == $ref"]]
 }
-foreach {f n} [list otpu_hbm_ch [wg_count otpu_hbm_cs] bcu1525_wg_top 1 bcu1525_wg_floorplan 1] {
+# the board's own files (create_project_wg.tcl: OTPU_WG_NAME, bcu1525 or alveo_u250). The impl_1
+# run's Vivado does not inherit it (it is set inside create_project_wg.tcl's process), so read
+# WG_XDC from the run's wg_params.tcl (the run directory is OUT/otpu.runs/impl_1) when it is not
+# in the environment.
+set wg_name ""
+if {[info exists ::env(OTPU_WG_NAME)] && $::env(OTPU_WG_NAME) ne ""} {
+  set wg_name $::env(OTPU_WG_NAME)
+} else {
+  set wg_par [file normalize [file join [pwd] ../../wg_params.tcl]]
+  if {[file exists $wg_par]} {
+    set fh [open $wg_par]; set wg_txt [read $fh]; close $fh
+    regexp {set WG_XDC ([A-Za-z0-9_]+)} $wg_txt -> wg_name
+  }
+}
+if {$wg_name eq ""} { set wg_name bcu1525 }
+puts "bcu1525_wg_check.tcl: board $wg_name"
+foreach {f n} [list otpu_hbm_ch [wg_count otpu_hbm_cs] ${wg_name}_wg_top 1 ${wg_name}_wg_floorplan 1] {
   set k [expr {[info exists ::otpu::ok($f)] ? $::otpu::ok($f) : 0}]
   if {$k != $n} { lappend wg_fail "$f.tcl finished $k of the build's $n" }
   puts "bcu1525_wg_check.tcl: $f.tcl finished $k of $n"

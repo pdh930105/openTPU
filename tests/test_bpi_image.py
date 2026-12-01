@@ -60,6 +60,18 @@ def test_bit_header_and_settings(tmp_path):
     assert not B.images(bitstream())[0].iprog
 
 
+def test_mcs_spi_order_is_read_as_it_is(tmp_path):
+    """The Alveo U250's SPIx4 .mcs holds the bitstream's plain bytes (its sync word at
+    0x01002000 + 0x50): load() must not apply the BPI x16 transform to it."""
+    body = bitstream()
+    f = tmp_path / "u250.mcs"
+    f.write_text(mcs_text(b"\xff" * 0x50 + body, base=0x01002000))
+    data, kind = B.load(str(f))
+    assert kind == "mcs (bitstream order)"
+    (img,) = B.images(data)
+    assert img.offset == 0x01002050 and img.reg("COR0") == [[0x02003FE5]]
+
+
 def test_mcs_and_flash_dump(tmp_path):
     a, b = bitstream(wbstar=0x4000), bitstream(cor0=0x02007FE5, frames=50)
     (tmp_path / "a.mcs").write_text(mcs_text(B.flash_order(a)))

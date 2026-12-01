@@ -3,6 +3,7 @@ fake setpci: the plain remove + rescan first, and only when the card is not back
 then Link Disable, then a secondary bus reset on its upstream port, with a rescan after each; the
 port held in D0 meanwhile and its power control restored after.
 """
+import os
 import subprocess
 from pathlib import Path
 
@@ -167,3 +168,74 @@ def test_setup_script_parses_and_documents_the_retrain():
     help_ = subprocess.run(["bash", str(HOST / "setup_pcie.sh"), "--help"],
                            capture_output=True, text=True, check=True).stdout
     assert "Retrain Link" in help_ and "--rescan" in help_
+
+
+def _bridge_layout(t: Path, base20="fff0", base22="fff0") -> Path:
+    """fake_sysfs plus a card whose two non-prefetchable BARs sit above the port's window (the
+    card host's BIOS: 0x20 = 0xfff0, disabled, and every MMIO a UR)."""
+    pci = fake_sysfs(t)
+    card = t / "devices" / "pci0000:00" / PORT / CARD
+    card.mkdir(parents=True)
+    (card / "vendor").write_text("0x10ee\n")
+    (card / "device").write_text("0x7028\n")
+    (card / "resource").write_text(
+        "0x0000000040900000 0x00000000409fffff 0x0000000000040200\n"
+        "0x0000000040a00000 0x0000000040a0ffff 0x0000000000040200\n")
+    (pci / "devices" / CARD).symlink_to(card)
+    (t / "cfg" / "20_w").write_text(base20 + "\n")
+    (t / "cfg" / "22_w").write_text(base22 + "\n")
+    return pci
+
+
+SETPCI = r"""
+setpci() {  # the fake: the port's window in T/cfg/{20,22}_w (no real device is ever touched)
+  local dev=$2 op reg f old val mask
+  for op in "${@:3}"; do
+    reg=${op%%=*}; f=$T/cfg/${reg//[^A-Za-z0-9]/_}
+    if [[ $op != *=* ]]; then cat "$f" 2>/dev/null || echo 0000; continue; fi
+    val=${op#*=}; mask=${val#*:}; val=${val%%:*}
+    if [[ $mask == "${op#*=}" ]]; then mask=ffff; fi        # no ":MASK": a full write
+    old=$(cat "$f" 2>/dev/null || echo 0000)
+    printf '%04x\n' $(( (0x$old & ~0x$mask) | (0x$val & 0x$mask) )) > "$f"
+  done
+}
+"""
+
+
+def _bridge_window(t: Path, op: str) -> str:
+    script = (f'set -euo pipefail; T={t}; pci={t}/bus/pci; state=/nonexistent; source "{LIB}"; '
+              f'cards() {{ for d in "$pci"/devices/*; do [[ "$(cat "$d/device" 2>/dev/null)" '
+              f'== 0x7028 ]] && basename "$d"; done; }}; '
+              f'ok() {{ echo "ok $*"; }}; note() {{ echo "$*"; }}; '
+              f'eval "$SETPCI"; fix_bridge_window')
+    subprocess.run(["bash", "-c", script], check=True, timeout=30, capture_output=True,
+                   env={**os.environ, "SETPCI": SETPCI})
+    return (t / "cfg" / f"{op}_w").read_text().strip()
+
+
+def test_a_disabled_bridge_window_is_widened_to_the_cards_bars(tmp_path):
+    _bridge_layout(tmp_path)
+    _bridge_window(tmp_path, "20")
+    assert (tmp_path / "cfg" / "20_w").read_text().strip() == "4090"
+    assert (tmp_path / "cfg" / "22_w").read_text().strip() == "40af"   # ..0x40afffff
+
+
+def test_a_bridge_window_that_covers_the_bars_is_left_alone(tmp_path):
+    _bridge_layout(tmp_path, "4090", "40a0")
+    _bridge_window(tmp_path, "20")
+    assert (tmp_path / "cfg" / "20_w").read_text().strip() == "4090"
+    assert (tmp_path / "cfg" / "22_w").read_text().strip() == "40a0"
+
+
+def test_a_unique_stock_u250_shell_is_recognised_for_removal(tmp_path):
+    pci = fake_sysfs(tmp_path)
+    for fn, dev in (("0.0", "0x5004"), ("0.1", "0x5005")):
+        d = tmp_path / "devices" / "pci0000:00" / PORT / f"0000:02:00.{fn[-1]}"
+        d.mkdir(parents=True)
+        (d / "vendor").write_text("0x10ee\n"); (d / "device").write_text(dev + "\n")
+        (pci / "devices" / d.name).symlink_to(d)
+    script = (f'set -euo pipefail; pci={pci}; state=/nonexistent; source "{LIB}"; '
+              f'port_of() {{ echo {PORT}; }}; stale_shells')
+    out = subprocess.run(["bash", "-c", script], check=True, timeout=30,
+                         capture_output=True, text=True).stdout
+    assert out.split() == ["0000:02:00.0", "0000:02:00.1"]

@@ -72,6 +72,10 @@
 `ifndef OTPU_WG_BHW                // the pairs' bank-half window, a channel's bytes' log2 (make_wg.py)
 `define OTPU_WG_BHW 0
 `endif
+`ifndef OTPU_WG_SLRS               // the part's SLRs (make_wg.py: a DCIRESET in each SLR's site)
+`define OTPU_WG_SLRS 3
+`endif
+// OTPU_WG_ECC (make_wg.py: 72 data bits) and OTPU_WG_NOBMC (no LEDs, UART or BMC UART)
 module otpu_fpga_top_bcu_wg #(
   parameter int CORE_KHZ   = 100000,        // core_clk as the block design makes it
   parameter int CORE_KHZ1  = CORE_KHZ,      // its fallback (clk133.tcl), or CORE_KHZ: none
@@ -94,10 +98,12 @@ module otpu_fpga_top_bcu_wg #(
   input  logic        clk300_2_n,
   input  logic        clk300_3_p,
   input  logic        clk300_3_n,
+`ifndef OTPU_WG_NOBMC
   output logic [2:0]  led,
   output logic        uart_tx,
   output logic        bmc_tx,               // the board management controller's UART (BB19 / BA19)
   input  logic        bmc_rx,
+`endif
 `ifdef OTPU_WG_X2
   // x2: the same S=2 card plus the two QSFP28 links. U9 alone supplies both quads' reference;
   // no SI5335 control pins, U12 buffer, or second STARTUPE3 owner (boards/bcu1525/x2/README.md).
@@ -116,8 +122,29 @@ module otpu_fpga_top_bcu_wg #(
   input  logic [PCIE_LANES-1:0] pcie_mgt_rxn,
   output logic [PCIE_LANES-1:0] pcie_mgt_txp,
   output logic [PCIE_LANES-1:0] pcie_mgt_txn,
-  // ---- the four DDR4 DIMMs (C0 .. C3: the MIGs' pins, constraints/bcu1525_wg_pins.xdc; par,
-  // cke1, odt1, cs_hi: the pins a single-rank UDIMM's controller does not drive)
+  // ---- the four DDR4 DIMMs (C0 .. C3: the MIGs' pins, constraints/<board>_wg_pins.xdc).
+  // OTPU_WG_ECC (Alveo U250: x4 ECC RDIMMs at 72 data bits): the board's two clock pairs, two
+  // CKEs, four chip selects and two ODTs, one rank used (the MIG drives ck_t/c[0], cke[0],
+  // cs_n[0], odt[0]; the top ties the rest: ck_t[1] 0 / ck_c[1] 1, cke[1] and odt[1] 0, cs_n[3:1]
+  // high), 18 strobe pairs, 72 data bits, no DM pins (DataMask NONE), and par from the MIG.
+  // Without it (BCU1525: single-rank UDIMMs) par is tied 0 and the other ranks' pins idle.
+`ifdef OTPU_WG_ECC
+`define OTPU_WG_DIMM(N) \
+  output logic [16:0] ddr4_c``N``_adr, \
+  output logic [1:0]  ddr4_c``N``_ba, \
+  output logic [1:0]  ddr4_c``N``_bg, \
+  output logic        ddr4_c``N``_act_n, \
+  output logic [1:0]  ddr4_c``N``_ck_t, \
+  output logic [1:0]  ddr4_c``N``_ck_c, \
+  output logic [1:0]  ddr4_c``N``_cke, \
+  output logic [3:0]  ddr4_c``N``_cs_n, \
+  output logic [1:0]  ddr4_c``N``_odt, \
+  output logic        ddr4_c``N``_reset_n, \
+  inout  wire  [71:0] ddr4_c``N``_dq, \
+  inout  wire  [17:0] ddr4_c``N``_dqs_t, \
+  inout  wire  [17:0] ddr4_c``N``_dqs_c, \
+  output logic        ddr4_c``N``_par
+`else
 `define OTPU_WG_DIMM(N) \
   output logic [16:0] ddr4_c``N``_adr, \
   output logic [1:0]  ddr4_c``N``_ba, \
@@ -137,6 +164,7 @@ module otpu_fpga_top_bcu_wg #(
   output logic        ddr4_c``N``_cke1, \
   output logic        ddr4_c``N``_odt1, \
   output logic [2:0]  ddr4_c``N``_cs_hi
+`endif
   `OTPU_WG_DIMM(0),
   `OTPU_WG_DIMM(1),
   `OTPU_WG_DIMM(2),
@@ -172,6 +200,13 @@ module otpu_fpga_top_bcu_wg #(
   logic [1:0]  bmc_bresp, bmc_rresp;
   logic bmc_awvalid, bmc_awready, bmc_wvalid, bmc_wready, bmc_bvalid, bmc_bready;
   logic bmc_arvalid, bmc_arready, bmc_rvalid, bmc_rready;
+  logic        bmc_tx_o, bmc_rx_i;          // the bridge's line (a card without one ties its RX)
+`ifndef OTPU_WG_NOBMC
+  assign bmc_tx = bmc_tx_o;
+  assign bmc_rx_i = bmc_rx;
+`else
+  assign bmc_rx_i = 1'b1;
+`endif
   localparam int CL  = CAW + 7;             // a channel's byte address bits
   localparam int DL  = CL + $clog2(2 * S);  // a DIMM's (its 2 S channels'): a DMA window's
   localparam int MAW = DL >= 33 ? DL : 33;  // S_AXI_H / S_AXI_P (the MIGs' AXI side)
@@ -239,7 +274,22 @@ module otpu_fpga_top_bcu_wg #(
     .P``_bready(S``_bready), .P``_araddr(S``_araddr), .P``_arvalid(S``_arvalid), \
     .P``_arready(S``_arready), .P``_rdata(S``_rdata), .P``_rresp(S``_rresp), \
     .P``_rvalid(S``_rvalid), .P``_rready(S``_rready)
-`define BD_DIMM(D) \
+`ifdef OTPU_WG_ECC
+// the RDIMM's MIG drives the first clock pair, CKE, chip select and ODT (one rank); the top ties
+// the board's second pair and the other ranks' pins (OTPU_WG_IDLE), and par comes from the MIG
+`define BD_DDR(D) \
+    .c300_``D``_clk_p(clk300_``D``_p), .c300_``D``_clk_n(clk300_``D``_n), \
+    .ddr4_c``D``_adr(ddr4_c``D``_adr), .ddr4_c``D``_ba(ddr4_c``D``_ba), \
+    .ddr4_c``D``_bg(ddr4_c``D``_bg), .ddr4_c``D``_act_n(ddr4_c``D``_act_n), \
+    .ddr4_c``D``_ck_t(ddr4_c``D``_ck_t[0:0]), .ddr4_c``D``_ck_c(ddr4_c``D``_ck_c[0:0]), \
+    .ddr4_c``D``_cke(ddr4_c``D``_cke[0:0]), .ddr4_c``D``_cs_n(ddr4_c``D``_cs_n[0:0]), \
+    .ddr4_c``D``_odt(ddr4_c``D``_odt[0:0]), .ddr4_c``D``_reset_n(ddr4_c``D``_reset_n), \
+    .ddr4_c``D``_dq(ddr4_c``D``_dq), \
+    .ddr4_c``D``_dqs_t(ddr4_c``D``_dqs_t), .ddr4_c``D``_dqs_c(ddr4_c``D``_dqs_c), \
+    .ddr4_c``D``_par(ddr4_c``D``_par)
+`else
+// a single-rank UDIMM: one clock pair, CKE, chip select and ODT, 64 data bits, 8 strobes and DM
+`define BD_DDR(D) \
     .c300_``D``_clk_p(clk300_``D``_p), .c300_``D``_clk_n(clk300_``D``_n), \
     .ddr4_c``D``_adr(ddr4_c``D``_adr), .ddr4_c``D``_ba(ddr4_c``D``_ba), \
     .ddr4_c``D``_bg(ddr4_c``D``_bg), .ddr4_c``D``_act_n(ddr4_c``D``_act_n), \
@@ -247,7 +297,11 @@ module otpu_fpga_top_bcu_wg #(
     .ddr4_c``D``_cke(ddr4_c``D``_cke), .ddr4_c``D``_cs_n(ddr4_c``D``_cs_n), \
     .ddr4_c``D``_odt(ddr4_c``D``_odt), .ddr4_c``D``_reset_n(ddr4_c``D``_reset_n), \
     .ddr4_c``D``_dm_n(ddr4_c``D``_dm_n), .ddr4_c``D``_dq(ddr4_c``D``_dq), \
-    .ddr4_c``D``_dqs_t(ddr4_c``D``_dqs_t), .ddr4_c``D``_dqs_c(ddr4_c``D``_dqs_c), \
+    .ddr4_c``D``_dqs_t(ddr4_c``D``_dqs_t), .ddr4_c``D``_dqs_c(ddr4_c``D``_dqs_c)
+`endif
+// the pair's resets, its DMA (M_AXI_DMA), the host's window (S_AXI_H) and the accelerator's
+// (S_AXI_P), the same on both DIMMs
+`define BD_AXI(D) \
     .mig_rst``D(mig_rst[D]), .sc_rstn``D(sc_rstn[D]), .calib``D(calib[D]), \
     .M_AXI_DMA``D``_awaddr(dm_awaddr[D]), .M_AXI_DMA``D``_awlen(dm_awlen[D]), \
     .M_AXI_DMA``D``_awvalid(dm_awvalid[D]), .M_AXI_DMA``D``_awready(dm_awready[D]), \
@@ -298,6 +352,7 @@ module otpu_fpga_top_bcu_wg #(
     .S_AXI_P``D``_rid(sp_rid[D]), .S_AXI_P``D``_rdata(sp_rdata[D]), \
     .S_AXI_P``D``_rresp(sp_rresp[D]), .S_AXI_P``D``_rlast(sp_rlast[D]), \
     .S_AXI_P``D``_rvalid(sp_rvalid[D]), .S_AXI_P``D``_rready(sp_rready[D])
+`define BD_DIMM(D) `BD_DDR(D), `BD_AXI(D)
   otpu_bdw_wrapper u_bd (
     .pcie_refclk_clk_p(pcie_refclk_p), .pcie_refclk_clk_n(pcie_refclk_n),
     .pcie_perstn(pcie_perst_n),
@@ -310,6 +365,8 @@ module otpu_fpga_top_bcu_wg #(
     `BD_LITE(M_AXI_CTL, ctl), `BD_LITE(M_AXI_BMC, bmc), `BD_LITE(M_AXI_GOV, gv),
     `BD_DIMM(0), `BD_DIMM(1), `BD_DIMM(2), `BD_DIMM(3));
 `undef BD_LITE
+`undef BD_DDR
+`undef BD_AXI
 `undef BD_DIMM
 
   // resets: synchronous, active high, one register each
@@ -329,7 +386,8 @@ module otpu_fpga_top_bcu_wg #(
 `else
   localparam int GOV_CARDS = 1;
 `endif
-  otpu_bcu_gov #(.CLK_HZ(CORE_KHZ * 1000), .CLK_HZ1(CORE_KHZ1 * 1000), .HAS_REG(1'b1),
+  localparam bit GOV_REG = `ifdef OTPU_WG_NOBMC 1'b0 `else 1'b1 `endif;   // the regulator's PMBus
+  otpu_bcu_gov #(.CLK_HZ(CORE_KHZ * 1000), .CLK_HZ1(CORE_KHZ1 * 1000), .HAS_REG(GOV_REG),
                  .IMG_PLATFORM(`OTPU_WG_PLATFORM), .IMG_SLICES(S), .IMG_CARDS(GOV_CARDS),
                  .IMG_HASH(`OTPU_WG_CFG_HASH), .IMG_BUILD(`OTPU_WG_BUILD_ID)) u_gov (
     .clk(core_clk), .rst(gov_rst), .temp(device_temp), .temp_alarm, .ot_alarm, .reg_t(reg_hot),
@@ -348,22 +406,22 @@ module otpu_fpga_top_bcu_wg #(
     .s_bresp(bmc_bresp), .s_bvalid(bmc_bvalid), .s_bready(bmc_bready),
     .s_araddr(bmc_araddr[15:0]), .s_arvalid(bmc_arvalid), .s_arready(bmc_arready),
     .s_rdata(bmc_rdata), .s_rresp(bmc_rresp), .s_rvalid(bmc_rvalid), .s_rready(bmc_rready),
-    .tx(bmc_tx), .rx(bmc_rx), .reg_hot, .reg_age);
+    .tx(bmc_tx_o), .rx(bmc_rx_i), .reg_hot, .reg_age);
 
   // ---- DCI calibrated again after configuration. In the multifunction banks (65: C1's address
   // and command and one data byte, 70: C3's) DCI needs a DCIRESET (DRC DCIRST-1). The MIG adds its
   // own when it knows its banks need one, but generated without their pins these did not. One
-  // DCIRESET in each SLR's configuration site (a VU9P takes three), in reset for DCI_RST_CYC core
-  // cycles after core_rst. Every MIG stays in reset until all three are LOCKED (two flip-flops
-  // into core_clk), or DCI_WAIT core cycles have passed without that (a DCIRESET never locking:
-  // the DIMMs as without one).
-  localparam int DCI_RST_CYC = 256, DCI_WAIT = 1 << 20;
+  // DCIRESET in each SLR's configuration site (a VU9P takes three, a VU13P four: OTPU_WG_SLRS), in
+  // reset for DCI_RST_CYC core cycles after core_rst. Every MIG stays in reset until all are
+  // LOCKED (two flip-flops into core_clk), or DCI_WAIT core cycles have passed without that (a
+  // DCIRESET never locking: the DIMMs as without one).
+  localparam int DCI_RST_CYC = 256, DCI_WAIT = 1 << 20, N_DCI = `OTPU_WG_SLRS;
   logic [$clog2(DCI_RST_CYC):0] dci_cnt = '0;
   logic [$clog2(DCI_WAIT):0]    dci_wt = '0;
   logic       dci_rst = 1'b1, dci_ok = 1'b0;
-  logic [2:0] dci_lk;
+  logic [N_DCI-1:0] dci_lk;
   (* ASYNC_REG = "TRUE" *) logic [1:0] dci_s = '0;
-  for (genvar i = 0; i < 3; i++) begin : g_dci
+  for (genvar i = 0; i < N_DCI; i++) begin : g_dci
     DCIRESET u_dci (.RST(dci_rst), .LOCKED(dci_lk[i]));
   end
   always_ff @(posedge core_clk) begin
@@ -647,20 +705,38 @@ module otpu_fpga_top_bcu_wg #(
       .m_rlast(sp_rlast[d]));
   end
 
-  // the pins a single-rank UDIMM's controller leaves: parity off, the other ranks idle
+  // the DIMM pins the MIG does not drive. A single-rank UDIMM: par 0, the other ranks' chip
+  // selects high, cke1 / odt1 low. An Alveo RDIMM (one rank on the board's 2-rank wiring): the
+  // MIG drives the first clock pair, CKE, chip select and ODT and par; the top holds the second
+  // pair static (ck_t 0 / ck_c 1), cke1 and odt1 low and the other ranks' chip selects high.
+`ifdef OTPU_WG_ECC
+`define OTPU_WG_IDLE(N) \
+  assign ddr4_c``N``_ck_t[1] = 1'b0; \
+  assign ddr4_c``N``_ck_c[1] = 1'b1; \
+  assign ddr4_c``N``_cke[1] = 1'b0; \
+  assign ddr4_c``N``_cs_n[3:1] = 3'b111; \
+  assign ddr4_c``N``_odt[1] = 1'b0;
+`else
 `define OTPU_WG_IDLE(N) \
   assign ddr4_c``N``_par = 1'b0; \
   assign ddr4_c``N``_cs_hi = 3'b111; \
   assign ddr4_c``N``_cke1 = 1'b0; \
   assign ddr4_c``N``_odt1 = 1'b0;
+`endif
   `OTPU_WG_IDLE(0)
   `OTPU_WG_IDLE(1)
   `OTPU_WG_IDLE(2)
   `OTPU_WG_IDLE(3)
 `undef OTPU_WG_IDLE
+`ifndef OTPU_WG_NOBMC
   assign uart_tx = 1'b1;
 
   // LEDs: led[0] the governor alive (1 Hz), led[1] PCIe link up and the governor in RUN, led[2]
   // the governor's WARN or a thermal trip, or the accelerator runs or halted cleanly
   assign led = {gov_led[2] | board_led[2] | board_led[1], pcie_link_up & gov_led[1], gov_led[0]};
+`else
+  // the U250's board file has no LED, UART or BMC UART: their status stays in the governor's
+  // registers (which the host polls) and the card's own system controller owns the front panel
+  logic unused_board = &{1'b0, gov_led, board_led, pcie_link_up};
+`endif
 endmodule

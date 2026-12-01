@@ -18,10 +18,18 @@ BCU = ROOT / "boards" / "bcu1525"
 TOP = ROOT / "rtl" / "boards" / "bcu1525" / "otpu_fpga_top_bcu_wg.sv"
 
 
-def _top_ports() -> dict[str, int]:
-    """The WG top's ports and their widths (the DIMM macro expanded for C0 .. C3; PCIE_LANES 16)."""
+def _top_ports(ecc: bool = False, nobmc: bool = False) -> dict[str, int]:
+    """The WG top's ports and their widths (the DIMM macro expanded for C0 .. C3; PCIE_LANES 16).
+    ecc: the Alveo U250's 72-bit ECC RDIMM variant (OTPU_WG_ECC); else the BCU1525's UDIMMs.
+    nobmc: the U250's OTPU_WG_NOBMC (no LEDs, UART or BMC UART)."""
     src = TOP.read_text()
     src = re.sub(r"`ifdef OTPU_WG_X2.*?`endif", "", src, flags=re.S)
+    if nobmc:
+        src = re.sub(r"`ifndef OTPU_WG_NOBMC\n.*?`endif\n", "", src, flags=re.S)
+    # the DIMM ports' two variants (the same ifdef also picks the block design's connections)
+    m = re.search(r"`ifdef OTPU_WG_ECC\n(.*?)`else\n(.*?)`endif", src, flags=re.S)
+    assert m, "the top's OTPU_WG_ECC DIMM variants"
+    src = src[:m.start()] + (m.group(1) if ecc else m.group(2)) + src[m.end():]
     head = src[src.index("module otpu_fpga_top_bcu_wg"):src.index(");")]
     mac = re.search(r"`define OTPU_WG_DIMM\(N\)(.*?)\n  `OTPU_WG_DIMM\(0\)", head, re.S).group(1)
     body = re.sub(r"`define OTPU_WG_DIMM\(N\).*?`undef OTPU_WG_DIMM", "", head, flags=re.S)
@@ -90,6 +98,7 @@ def test_make_wg_writes_the_targets_parameters(tmp_path):
     assert "`define OTPU_XPOST 1" in vh and "`define OTPU_XSW 11" in vh
     tcl = (out / "wg_params.tcl").read_text()
     assert "set CORE_KHZ 150000" in tcl
+    assert "set WG_MCS_ADDR 0x0\n" in tcl       # the BCU1525's flash: the shell at 0
     # the governor's identity words (otpu_bcu_gov IMAGE ..): the board's own PLATFORM, ARCH_HASH
     # and BUILD_ID, the values OTPU_BOARD gives otpu_board
     h = re.search(r"set ARCH_HASH ([0-9a-f]{8})", tcl).group(1)
@@ -130,7 +139,7 @@ def test_make_wg_caw_follows_channel_bytes(tmp_path):
     assert "CAW=$WG_CAW" in tcl and "WG_CAW BUILD_ID" in tcl
     bd = (BCU / "vivado" / "bd_wg.tcl").read_text()
     assert "-range ${DIMM_GIB}G" in bd and "CONFIG.ADDR_WIDTH 64" in bd
-    assert "C0.DDR4_AxiAddressWidth 33" in bd and "MTA8ATF1G64AZ-2G3" in bd
+    assert "CONFIG.C0.DDR4_AxiAddressWidth $WG_MAW" in bd and "MTA8ATF1G64AZ-2G3" in bd
 
 
 def test_make_wg_bhw_follows_the_targets_variant(tmp_path):
@@ -180,12 +189,15 @@ def test_run_vivado_takes_a_target_variant(name, ok):
     assert ("PASSED" in r.stdout) == ok and (r.returncode == 0) == ok
 
 
-@pytest.mark.parametrize("f", ["bcu1525_wg_floorplan.tcl", "bcu1525_wg_top.tcl"])
+@pytest.mark.parametrize("f", ["bcu1525/constraints/bcu1525_wg_floorplan.tcl",
+                               "bcu1525/constraints/bcu1525_wg_top.tcl",
+                               "alveo-u250/constraints/alveo_u250_wg_floorplan.tcl",
+                               "alveo-u250/constraints/alveo_u250_wg_top.tcl"])
 def test_wg_constraint_tcl_has_no_top_level_return(f):
     """In a file read as a constraint (read_xdc) a return does not end it: the floorplan went on to
     resize_pblock with no SLR after its "no floorplan" branch (dev100b, 2026-10-28)."""
     depth, in_proc = 0, False
-    for n, line in enumerate((BCU / "constraints" / f).read_text().splitlines(), 1):
+    for n, line in enumerate((ROOT / "boards" / f).read_text().splitlines(), 1):
         if line.lstrip().startswith("#"):
             continue
         if depth == 0 and re.match(r"\s*proc\b", line):
@@ -203,13 +215,18 @@ def test_make_wg_refuses_an_odd_divide(tmp_path):
 
 
 def test_wg_project_reads_its_constraint_files():
+    """create_project_wg.tcl's files by board (WG_XDC: <board>_wg_pins.xdc, _wg_clocks.xdc,
+    _wg_floorplan.tcl, _wg_top.tcl; the shared crossings and the BCU1525's check/place hooks)."""
     tcl = (BCU / "vivado" / "create_project_wg.tcl").read_text()
-    for f in ("bcu1525_wg_pins.xdc", "bcu1525_wg_clocks.xdc", "otpu_hbm_ch.tcl", "otpu_mxu_stage.tcl", "otpu_clk2x.tcl",
-              "bcu1525_wg_floorplan.tcl", "bcu1525_wg_top.tcl", "bcu1525_wg_check.tcl", "bd_wg.tcl",
+    for f in ("${WG_XDC}_wg_pins.xdc", "${WG_XDC}_wg_clocks.xdc", "otpu_hbm_ch.tcl",
+              "otpu_mxu_stage.tcl", "otpu_clk2x.tcl", "${WG_XDC}_wg_floorplan.tcl",
+              "${WG_XDC}_wg_top.tcl", "bcu1525_wg_check.tcl", "bd_wg.tcl",
               "bcu1525_wg_place_pre.tcl"):
         assert f in tcl, f
-    for f in ("bcu1525_wg_floorplan.tcl", "bcu1525_wg_top.tcl"):
-        assert (BCU / "constraints" / f).exists(), f
+    for board, name in (("bcu1525", "bcu1525"), ("alveo-u250", "alveo_u250")):
+        for f in (f"{name}_wg_pins.xdc", f"{name}_wg_clocks.xdc",
+                  f"{name}_wg_floorplan.tcl", f"{name}_wg_top.tcl"):
+            assert (ROOT / "boards" / board / "constraints" / f).exists(), f
     for f in ("bcu1525_wg_check.tcl", "bcu1525_wg_place_pre.tcl", "impl_resume.tcl", "post_impl.tcl"):
         assert (BCU / "vivado" / f).exists(), f
     assert (ROOT / "boards/bcu1525/constraints/otpu_hbm_ch.tcl").exists()
@@ -311,7 +328,7 @@ def test_wg_vivado_scripts_take_two_slices():
     assert "set RLYW [expr {32 * $WG_S}]" in cp and "RLY=$RLYW'h$RLY" in cp
     bd = (BCU / "vivado" / "bd_wg.tcl").read_text()
     assert "set DIMM_GIB [expr {1 << ($WG_CAW - 23 + $WG_S)}]" in bd
-    assert "$WG_CAW + $WG_S > 26" in bd
+    assert "$WG_CAW + $WG_S > $WG_MAW - 7" in bd
     fp = (BCU / "constraints" / "bcu1525_wg_floorplan.tcl").read_text()
     assert "set WG_SLRS" in fp and "create_pblock pblock_slice$s" in fp and "pblock_ctl" in fp
     assert "g_slice?$s?." in fp and "u_sys/g_ch?$j?.u_br/u_cs" in fp
@@ -454,13 +471,13 @@ def test_wg_floorplan_places_the_bridge_pipelines_sc_dma_and_the_mmcm(tmp_path):
 
 
 def test_wg_build_checks_the_synthesis_and_stops_on_request():
-    """build.tcl sources the synthesis check at two slices (or with OTPU_WG_STOP=synth) in a scope of
-    its own, before it closes the synthesized design, and OTPU_WG_STOP=synth (run_vivado.sh
-    WG_STOP=synth) then stops it: the S=2 pre-check, synthesis and its checks only; WG_STOP=link
-    stops in opt_design's pre-hook, the netlist linked and its constraints checked."""
+    """build.tcl sources the synthesis check at two slices in a scope of its own, before it closes
+    the synthesized design, and OTPU_WG_STOP=synth (run_vivado.sh WG_STOP=synth) then stops it: the
+    S=2 pre-check, synthesis and its checks only; WG_STOP=link stops in opt_design's pre-hook, the
+    netlist linked and its constraints checked."""
     b = (BCU / "vivado" / "build.tcl").read_text()
-    assert "regexp {set WG_S 2} $wg_txt] || $wg_stop" in b
-    assert "apply {{here out} { source $here/bcu1525_wg_synth_check.tcl }} $here $out" in b
+    assert "set wg_s2 [regexp {set WG_S 2} $wg_txt]" in b
+    assert "if {$wg_s2} { apply {{here out} { source $here/bcu1525_wg_synth_check.tcl }} $here $out }" in b
     assert b.index("bcu1525_wg_synth_check.tcl") < b.index("close_design") < b.index("OTPU_WG_STOP=synth)")
     ck = (BCU / "vivado" / "bcu1525_wg_check.tcl").read_text()        # (WG_STOP=link: opt_design's pre-hook)
     assert ck.index("every constraint file finished") < ck.index('$::env(OTPU_WG_STOP) eq "link"')
@@ -1212,6 +1229,7 @@ def test_wg_hrs(tmp_path, spec, ds, ok):
         "proc get_bd_intf_ports {p} { return iport:$p }\n"
         "proc connect_bd_net {a b} { puts \"net $a $b\" }\n"
         "proc connect_bd_intf_net {a b} { puts \"intf $a $b\" }\n"
+        "set WG_MAW 33\n"
         f"{proc}\n"
         "if {[catch {set HRS [hrs_dimms $::env(OTPU_WG_HRS)]} e]} { puts stderr $e; exit 1 }\n"
         "foreach d {0 1 2 3} {\n" + blk + "\n}\n"
@@ -1270,7 +1288,7 @@ def test_wg_prs(tmp_path, spec, ws, on, ok):
         "proc get_bd_intf_ports {p} { return iport:$p }\n"
         "proc connect_bd_net {a b} { puts \"net $a $b\" }\n"
         "proc connect_bd_intf_net {a b} { puts \"intf $a $b\" }\n"
-        f"set WG_S {ws}\n{proc}\n"
+        f"set WG_S {ws}\nset WG_MAW 33\n{proc}\n"
         "if {[catch {set PRS [prs_on $::env(OTPU_WG_PRS) $WG_S]} e]} { puts stderr $e; exit 1 }\n"
         "foreach d {0 1 2 3} {\n" + blk + "\n}\n"
         "foreach k [lsort [array names CFG]] { puts \"cfg $k $CFG($k)\" }\n")
@@ -1343,3 +1361,179 @@ def test_wg_step_bd(tmp_path, log, rc):
     assert r.returncode == rc, r.stdout + r.stderr
     assert "NOT STOPPED" not in r.stdout
     assert ("done: block design" in r.stdout) == (rc == 0)
+
+
+# ---- the Alveo U250 (targets/alveo-u250.toml, boards/alveo-u250): VU13P, four 16 GB ECC RDIMMs
+
+U250 = ROOT / "boards" / "alveo-u250"
+U250_XSA = Path("/opt/xilinx/platforms/xilinx_u250_gen3x16_xdma_4_1_202210_1/hw/hw.xsa")
+
+
+def test_u250_pins_are_generated_and_cover_the_top(tmp_path):
+    """alveo_u250_wg_pins.xdc is gen_pins.py's output from AMD's U250 board file, and every bit of
+    the top's ports (OTPU_WG_ECC: the RDIMMs' 72 data bits) has one pad, none twice: 144 a DIMM
+    (no DM), 64 PCIe, the eight clocks, the reference clock pair and PERST#; no bank VREF."""
+    if not U250_XSA.exists():
+        pytest.skip("no Alveo U250 Vitis platform (hw.xsa)")
+    xdc = U250 / "constraints" / "alveo_u250_wg_pins.xdc"
+    clk = U250 / "constraints" / "alveo_u250_wg_clocks.xdc"
+    before, clocks = xdc.read_text(), clk.read_text()
+    out = tmp_path / "cons"
+    subprocess.run([sys.executable, str(U250 / "scripts" / "gen_pins.py"), "--out", str(out)],
+                   check=True, capture_output=True)
+    assert (out / xdc.name).read_text() == before, "alveo_u250_wg_pins.xdc is stale: run gen_pins.py"
+    assert (out / clk.name).read_text() == clocks, "alveo_u250_wg_clocks.xdc is stale"
+    # the clocks no IP creates, in their own file (the normal order), none in the pins' (late):
+    # C1's 300 MHz (the clock wizard's) and the PCIe reference; C0's, C2's and C3's are their MIGs'
+    assert "create_clock" not in before
+    assert re.findall(r"create_clock .*\[get_ports (\S+)\]", clocks) == ["clk300_1_p", "pcie_refclk_p"]
+    pins = _xdc_pins(before)
+    assert len(set(pins.values())) == len(pins), "a pad used twice"
+    want = set()
+    for name, w in _top_ports(ecc=True, nobmc=True).items():
+        want |= {name} if w == 1 else {f"{name}[{i}]" for i in range(w)}
+    assert set(pins) == want, (sorted(want - set(pins))[:8], sorted(set(pins) - want)[:8])
+    # a MIG's pads only for its own signals: one DIMM's 144 (72 dq, 18 + 18 strobes, 17 adr, ...)
+    for d in range(4):
+        assert sum(p.startswith(f"ddr4_c{d}_") for p in pins) == 144
+        assert not any(p.startswith(f"ddr4_c{d}_dm") for p in pins)
+    assert "pcie_perst_n" in pins and "pcie_refclk_p" in pins and "clk300_1_p" in pins
+    # no bank VREF: the MIGs train each data byte's own (HPIO_VREF)
+    assert "INTERNAL_VREF" not in before
+
+
+def test_make_wg_u250_parameters(tmp_path):
+    """make_wg.py --target alveo-u250: the target's four 16 GB x4 ECC RDIMMs (72 data bits, no DM,
+    the MIG's AXI at 34), WG 8 at S 1 with CAW 26 (8 GiB a channel), the slice in SLR2 (RLY
+    55225599), the VU13P's four SLRs (OTPU_WG_SLRS) and the board's own constraint files."""
+    out = tmp_path / "wg"
+    r = subprocess.run([sys.executable, str(BCU / "scripts" / "make_wg.py"), str(out),
+                        "--target", "alveo-u250"], check=True, capture_output=True, text=True)
+    assert "slice in SLR2" in r.stdout and "CAW 26" in r.stdout
+    vh = (out / "otpu_bcu_wg_defines.vh").read_text()
+    for d in ("`define OTPU_WG_CAW 26\n", "`define OTPU_WG_BHW 0\n", "`define OTPU_WG_S 1\n",
+              "`define OTPU_WG_SLRS 4\n", "`define OTPU_WG_DMAP 8'hE4\n",
+              "`define OTPU_WG_ECC\n", "`define OTPU_WG_NOBMC\n",
+              "`define OTPU_WG_PLATFORM 8\n"):
+        assert d in vh, d
+    tcl = (out / "wg_params.tcl").read_text()
+    for s in ("set RLY 55225599\n", "set WG_SLR 2\n", "set WG_SLRS [list 2]\n", "set WG_S 1\n",
+              "set WG_CAW 26\n", "set WG_PART xcu250-figd2104-2L-e\n",
+              "set WG_CONS boards/alveo-u250/constraints\n", "set WG_XDC alveo_u250\n",
+              "set WG_TOP otpu_fpga_top_bcu_wg\n", "set WG_MAW 34\n",
+              "set WG_MEM_TYPE RDIMMs\n", "set WG_MEM_PART MTA18ASF2G72PZ-2G3\n",
+              "set WG_DATA_W 72\n", "set WG_DM NONE\n", "set WG_ECC true\n",
+              "set WG_MCS_ADDR 0x01002000\n"):
+        assert s in tcl, s
+    rtl = re.search(r"set RTL \[list (.*)\]", tcl).group(1).split()
+    assert rtl == [f"rtl/{f}" for f in T.sources("alveo-u250")]
+    assert rtl[-1] == "rtl/boards/bcu1525/otpu_fpga_top_bcu_wg.sv"
+    assert all((ROOT / f).exists() for f in rtl)
+    # the MCS goes behind the golden: post_impl.tcl reads WG_MCS_ADDR rather than a fixed 0x0
+    pi = (BCU / "vivado" / "post_impl.tcl").read_text()
+    assert 'loadbit "up $mcs_addr $out/otpu.bit"' in pi
+    assert "set WG_MCS_ADDR (0x[0-9A-Fa-f]+)" in pi
+
+
+def test_make_wg_u250_slr_and_refusals(tmp_path):
+    """The U250's slice may go in any of the four SLRs (--slr 0 .. 3: the bridge pipelines follow,
+    one per DIMM) and not past them; --plan (two slices) is bcu1525-s2's."""
+    for slr in range(4):
+        out = tmp_path / f"slr{slr}"
+        subprocess.run([sys.executable, str(BCU / "scripts" / "make_wg.py"), str(out),
+                        "--target", "alveo-u250", "--slr", str(slr)], check=True, capture_output=True)
+        tcl = (out / "wg_params.tcl").read_text()
+        rly = re.search(r"set RLY (\w+)\n", tcl).group(1)
+        assert f"set WG_SLR {slr}\n" in tcl and f"set WG_SLRS [list {slr}]\n" in tcl
+        assert len(rly) == 8 and rly != "55225599" if slr != 2 else rly == "55225599"
+    r = subprocess.run([sys.executable, str(BCU / "scripts" / "make_wg.py"), str(tmp_path / "x"),
+                        "--target", "alveo-u250", "--slr", "4"], capture_output=True, text=True)
+    assert r.returncode != 0 and "SLRs are 0, 1, 2, 3" in r.stderr
+    r = subprocess.run([sys.executable, str(BCU / "scripts" / "make_wg.py"), str(tmp_path / "y"),
+                        "--target", "alveo-u250", "--plan", "c"], capture_output=True, text=True)
+    assert r.returncode != 0 and "--plan is bcu1525-s2's" in r.stderr
+
+
+def test_u250_top_lints_against_the_block_designs_ports(have_verilator, tmp_path):
+    """Verilator lint of otpu_fpga_top_bcu_wg at the U250's defines (OTPU_WG_ECC's 72-bit RDIMM
+    ports, OTPU_WG_SLRS 4) against the block design's wrapper, its MIGs' AXI addresses at 34 bits
+    (OTPU_WG_STUB_MAW): no error, no warning in the WG files but the flip-flops' initial values."""
+    subprocess.run([sys.executable, str(BCU / "scripts" / "make_wg.py"), str(tmp_path),
+                    "--target", "alveo-u250"], check=True, capture_output=True)
+    rtl = [str(ROOT / "rtl" / f) for f in T.sources("alveo-u250")]
+    r = subprocess.run(
+        ["verilator", "--lint-only", "-Wall", "-Wno-fatal", "-Wno-UNUSEDSIGNAL", "-Wno-UNUSEDPARAM",
+         "-Wno-DECLFILENAME", "-Wno-PINCONNECTEMPTY", "-Wno-GENUNNAMED", "-Wno-VARHIDDEN",
+         "-DSYNTHESIS", "-DOTPU_FPGA_INIT", "-DOTPU_WG_STUB_MAW=34",
+         "--top-module", "otpu_fpga_top_bcu_wg",
+         str(BCU / "sim" / "unisim_dsp48e2_stub.sv"), str(BCU / "sim" / "unisim_stubs.sv"),
+         str(tmp_path / "otpu_bcu_wg_defines.vh"), *rtl,
+         str(BCU / "sim" / "otpu_bdw_wrapper_stub.sv")], capture_output=True, text=True)
+    msgs = [m for m in (r.stdout + r.stderr).splitlines() if m.startswith("%")]
+    assert not [m for m in msgs if m.startswith("%Error")], msgs[:20]
+    wg = ("otpu_fpga_top_bcu_wg.sv", "otpu_bcu_wg_sys.sv", "otpu_mig_pair.sv", "otpu_mig_hmux.sv")
+    bad = [m for m in msgs if any(f in m for f in wg) and "PROCASSINIT" not in m]
+    assert not bad, bad[:20]
+
+
+def test_u250_run_vivado_and_makefile_take_the_u250():
+    """boards/alveo-u250/run_vivado.sh runs the BCU1525 WG flow on the U250's part (no target
+    argument: WG_TARGET defaults to alveo-u250 and takes its variants), at the low-load defaults
+    (JOBS 2, SYNTH_THREADS 4, CORE_MHZ 100); the Makefile passes its python and the target."""
+    rv = (U250 / "run_vivado.sh").read_text()
+    assert 'tname="${WG_TARGET:-alveo-u250}"' in rv
+    assert 'case "${tname%%:*}" in alveo-u250) ;; *)' in rv
+    assert "-tclargs xcu250-figd2104-2L-e" in rv
+    assert 'JOBS:-2' in rv and 'SYNTH_THREADS:-4' in rv and 'CORE_MHZ:-100' in rv
+    assert "boards/bcu1525/vivado/create_project_wg.tcl" in rv
+    assert "boards/bcu1525/scripts/make_wg.py" in rv
+    assert "OTPU_WG_OUT" in rv and "STEP=bd" in rv
+    mk = (U250 / "Makefile").read_text()
+    assert "CORE_MHZ ?= 100" in mk and "JOBS ?= 2" in mk and "SYNTH_THREADS ?= 4" in mk
+    assert "PYTHON=$(PYTHON)" in mk and "OUT_DIR=$(OUT)" in mk
+    # the JTAG bring-up target (volatile: scripts/load_jtag.py, the U250's xcvu13p) and selftest
+    # on the card's device node, which is /dev/xdmaN, not the PCI BDF
+    assert "jtag:" in mk and "scripts/load_jtag.py --bit $(BIT)" in mk
+    assert "--backend board --dev $(DEV)" in mk
+    lj = (U250 / "scripts" / "load_jtag.py").read_text()
+    assert 'PART = "xcu250*"' in lj and "t.program(a.bit, a.timeout)" in lj
+    assert 'board="alveo-u250"' in lj
+    # the target and its variant pass the script's check (as the BCU1525's)
+    line = next(l for l in rv.splitlines() if l.startswith('case "${tname'))
+    for name, ok in (("alveo-u250", True), ("alveo-u250:bhw", True), ("alveo-u250-x", False)):
+        r = subprocess.run(["bash", "-c", f"tname='{name}'; {line}; echo PASSED"],
+                           capture_output=True, text=True)
+        assert ("PASSED" in r.stdout) == ok and (r.returncode == 0) == ok, name
+
+
+def test_u250_floorplan_and_top_tcl():
+    """alveo_u250_wg_floorplan.tcl: one pblock for u_sys/u_board and the 8 bridge core halves in
+    WG_SLR (one slice only: WG_S 2 refused), the MXU DSPs' columns nested; the U250 top's four
+    DCIRESETs (one each SLR) in alveo_u250_wg_top.tcl."""
+    fp = (U250 / "constraints" / "alveo_u250_wg_floorplan.tcl").read_text()
+    assert "resize_pblock $pb -add SLR$fp_slr" in fp
+    assert "get_cells -quiet u_sys/u_board" in fp
+    assert "u_sys/g_ch[*].u_br/u_cs" in fp
+    assert "proc ::otpu::fp_mxu" in fp and "the Alveo U250 target is one slice" in fp
+    assert "alveo_u250_wg_floorplan" in fp and "incr ::otpu::ok(alveo_u250_wg_floorplan)" in fp
+    cp = (BCU / "vivado" / "create_project_wg.tcl").read_text()
+    assert "${WG_XDC}_wg_floorplan.tcl" in cp and "${WG_XDC}_wg_top.tcl" in cp
+    top = (U250 / "constraints" / "alveo_u250_wg_top.tcl").read_text()
+    assert "if {[llength $dci] != 4}" in top and "one each SLR" in top
+    assert "incr ::otpu::ok(alveo_u250_wg_top)" in top
+    # no LEDs, UART or BMC UART on the U250 (OTPU_WG_NOBMC): no such port in the top
+    ports = _top_ports(ecc=True, nobmc=True)
+    assert not {"led", "uart_tx", "bmc_tx", "bmc_rx"} & set(ports)
+
+
+def test_tcl_scripts_have_no_comment_after_a_closing_brace():
+    """Tcl starts a comment only at the beginning of a command: `if {...} { ... }  # note` is a
+    "wrong # args" error, not a comment (post_impl.tcl's MCS fallback had exactly that and failed
+    the post step after a successful write_bitstream)."""
+    bad = []
+    for f in (ROOT / "boards").rglob("*.tcl"):
+        for n, line in enumerate(f.read_text(errors="replace").splitlines(), 1):
+            s = line.strip()
+            if not s.startswith("#") and re.search(r"\}\s+#", s):
+                bad.append(f"{f.relative_to(ROOT)}:{n}: {s}")
+    assert not bad, bad[:10]

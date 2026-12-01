@@ -282,7 +282,7 @@ def cmd_load(a) -> int:
     from opentpu.host.jtagaxi import JtagAxi
     a.out.mkdir(parents=True, exist_ok=True)
     res = {"bit": str(a.bit), "start": time.strftime("%F %T")}
-    t = JtagAxi(a.serial, log=a.out / "vivado.log")
+    t = JtagAxi(a.serial, part=a.part, board=a.board, log=a.out / "vivado.log")
     try:
         res["mon_before"] = t.mon()
         log(f"JTAG {t.target}; before: {res['mon_before']}")
@@ -313,7 +313,7 @@ def cmd_up(a) -> int:
     if not a.no_jtag:
         from opentpu.host.jtagaxi import JtagAxi
         try:
-            jt = JtagAxi(a.serial, log=a.out / "vivado.log")
+            jt = JtagAxi(a.serial, part=a.part, board=a.board, log=a.out / "vivado.log")
         except BaseException:
             pcie.close()
             raise
@@ -321,8 +321,13 @@ def cmd_up(a) -> int:
     g = G.Gov(card)
 
     def guard_of(csv):
-        gd = G.Guard(card, csv=csv)
-        gd.read_first()
+        gd = G.Guard(card, csv=csv, use_bmc=not a.no_bmc)
+        if not a.no_bmc:
+            try:
+                gd.read_first()
+            except Exception as e:      # the Alveo U250's board file has no BMC (no bridge,
+                gd.use_bmc = False      # no watch, no UART): the governor's die is the guard's
+                log(f"no BMC reading ({e}): the governor's die alone")
         return gd.start()
     guard, rc = None, 1
     try:
@@ -418,6 +423,9 @@ def main(argv=None) -> int:
     up.add_argument("--ltx", type=Path, help="the build's probes file: each MIG's report")
     up.add_argument("--no-jtag", action="store_true",
                     help="no JTAG (no SYSMON over JTAG, no JPROGRAM, no MIG report)")
+    up.add_argument("--no-bmc", action="store_true",
+                    help="no BMC regulator reading (an Alveo U250, whose board file has none; "
+                         "an unreadable BMC falls back to this by itself)")
     up.add_argument("--no-trips", action="store_true")
     up.add_argument("--resume", type=float, default=RESUME_C, metavar="C",
                     help=f"the governor's RESUME for the GOs (%(default)s C; at most "
@@ -435,6 +443,11 @@ def main(argv=None) -> int:
     for p in (ld, up):
         p.add_argument("--out", required=True, type=Path)
         p.add_argument("--serial", default=SERIAL)
+        p.add_argument("--part", default=os.environ.get("OTPU_JTAG_PART") or "xcvu9p*",
+                       help="the FPGA's device name in the JTAG target (%(default)s; the Alveo "
+                            "U250's xcu250*, OTPU_JTAG_PART)")
+        p.add_argument("--board", default=os.environ.get("OTPU_JTAG_BOARD") or "bcu1525",
+                       help="the card's name in the JTAG target (%(default)s, OTPU_JTAG_BOARD)")
     a = ap.parse_args(argv)
     if not a.serial and (a.cmd == "load" or not a.no_jtag):
         ap.error("--serial: the card's FT4232H serial (or BCU_CARD0_SERIAL)")

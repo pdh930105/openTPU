@@ -1,7 +1,8 @@
 # Targets: one design, many boards and chips
 
 openTPU builds for several targets from one source tree: the YPCB-00338 card in production, the
-BCU1525 (Virtex UltraScale+ VU9P, four DDR4 DIMMs: four targets, below), ASICs (NanGate45 with OpenROAD now), and
+BCU1525 (Virtex UltraScale+ VU9P, four DDR4 DIMMs: four targets, below), the Alveo U250 (VU13P,
+four ECC RDIMMs: one target, below), ASICs (NanGate45 with OpenROAD now), and
 whatever comes next. A target is one file, `targets/<name>.toml`; everything that depends on it
 is derived from that file by `opentpu/target.py`. The design rationale is in
 `docs/superpowers/specs/2026-10-10-multi-target-design.md`.
@@ -53,6 +54,20 @@ Their variants. *Production* is what the cards run and what the documents' numbe
 
 A production variant's `[arch]` values are fixed by the bitstreams in use: change one and the
 CFG_HASH changes, and the host refuses programs compiled for the other.
+
+## The Alveo U250's target
+
+The Alveo U250 (VU13P, four 16 GB DDR4-2400 ECC RDIMMs) is the same WG design on the bigger
+card: one slice at WG 8, 8 channels of 128-byte beats, two a DIMM, on AMD's DDR4 MIG
+([alveo_u250.md](alveo_u250.md)). `targets/alveo-u250.toml`:
+
+| Target | Platform id | What | Memory | Docs |
+|---|---:|---|---|---|
+| `alveo-u250` | 8 | one slice at MCOLS 8 (WG 8), 8 channels, 8 GiB each; 36-bit DRAM addresses, 64 GiB | AMD's DDR4 MIG, DDR4-2400, ECC RDIMM | [alveo_u250.md](alveo_u250.md) |
+
+Its variants are the BCU1525 WG ones (`:kt`, `:bhw`, `:bhw16`, `:ic`, `:wmx`): they are about
+the DIMMs' banks and the ISA, not the card. The part is `xcu250-figd2104-2L-e`, one DIMM a SLR
+(C0 SLR0 .. C3 SLR3), and the build is `boards/alveo-u250/` over the BCU1525's scripts.
 
 ## The four layers of a target
 

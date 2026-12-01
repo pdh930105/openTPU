@@ -47,7 +47,29 @@ if {[llength [get_cells -quiet u_link]]} { source $here/../x2/post_x2.tcl }
 
 write_bitstream -force $out/otpu.bit
 if {[llength [get_debug_cores -quiet]]} { write_debug_probes -force $out/otpu.ltx }
-# the configuration flash: Micron MT25QU01G, 1 Gb (128 MB), SPI x4 (UG1268)
-write_cfgmem -force -format mcs -size 128 -interface SPIx4 -loadbit "up 0x0 $out/otpu.bit" $out/otpu.mcs
+# the configuration flash: Micron MT25QU01G, 1 Gb (128 MB), SPI x4 (UG1268), the BCU1525's. The
+# Alveo U250's is a 1 Gb QSPI device behind the shell's axi_quad_spi (XRT's xbmgmt program --image
+# writes it; docs/alveo_u250.md "Programming"): the same 128 MB, SPI x4, so its MCS comes out too.
+# WG_MCS_ADDR (wg_params.tcl) is where the shell bitstream starts: 0 on the BCU1525, 0x01002000 on
+# the U250, behind the write-protected golden (XRT writes the guard and the shell there).
+set mcs_addr ""
+if {[info exists ::env(OTPU_MCS_ADDR)]} {
+  set mcs_addr $::env(OTPU_MCS_ADDR)
+} elseif {[file exists $out/wg_params.tcl]} {
+  set fh [open $out/wg_params.tcl]; set wg_txt [read $fh]; close $fh
+  if {![regexp {set WG_MCS_ADDR (0x[0-9A-Fa-f]+)} $wg_txt -> mcs_addr]} {
+    # never fall back to 0 here: on the U250 that is the write-protected golden's slot, and
+    # writing the image there would destroy the recovery image
+    error "post_impl.tcl: $out/wg_params.tcl has no WG_MCS_ADDR (run make_wg.py again)"
+  }
+}
+if {$mcs_addr eq ""} {
+  # an output from before WG_MCS_ADDR: only the BCU1525's image goes at 0
+  if {[string match *xcu250* [get_property PART [current_design]]]} {
+    error "post_impl.tcl: no WG_MCS_ADDR and the U250's golden sits at 0 (run make_wg.py again)"
+  }
+  set mcs_addr 0x0
+}
+write_cfgmem -force -format mcs -size 128 -interface SPIx4 -loadbit "up $mcs_addr $out/otpu.bit" $out/otpu.mcs
 puts "bitstream: $out/otpu.bit"
 if {$wns < 0} { puts "WARNING: timing not met (WNS $wns ns) -- see reports/timing_summary.rpt" }
