@@ -17,8 +17,9 @@ from opentpu.isasim import Config, board_config
 
 # the targets at WG 8 (weight groups, the channel bridges' adapter knobs): the BCU1525 at one
 # slice (targets/bcu1525-wg.toml), at two (bcu1525-s2.toml) and two cards of those (bcu1525-x2),
-# and the Alveo U250, the same one wide slice on the bigger card (targets/alveo-u250.toml)
-WG_TARGETS = {"bcu1525-wg", "bcu1525-s2", "bcu1525-x2", "alveo-u250"}
+# the Alveo U250, the same one wide slice on the bigger card (targets/alveo-u250.toml), and the
+# Alveo U50, the same slice on the HBM card (targets/alveo-u50.toml: 8 GiB, AW 33)
+WG_TARGETS = {"bcu1525-wg", "bcu1525-s2", "bcu1525-x2", "alveo-u250", "alveo-u50"}
 
 ROOT = Path(__file__).resolve().parents[1]
 

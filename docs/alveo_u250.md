@@ -198,7 +198,9 @@ the micro-USB JTAG on 2026-12-01, volatile: `make jtag` programs the image,
 takes the governor through RESUME and the GOs to RUN with the four DIMMs on (`ID` `0x4f545055`,
 die ~45 C; `--no-bmc` is in the target's defaults, the board file has no BMC). The U50 in the same
 host (`0000:05:00.0`, `10ee:5020/5021`) is never touched: the rescan only removes the shell's
-functions on the port it recorded for the U250.
+functions on the port it recorded for the U250. Its own port is `docs/alveo_u50.md` (the HBM
+card: `targets/alveo-u50.toml` and `boards/alveo-u50` — the machine and the pins; no bitstream
+yet, and the card has no JTAG, so nothing there is written to it).
 
 The host's root port left its non-prefetchable memory window disabled while programming the card's
 BARs above it, which turned every MMIO access into a UR (`0xffffffff`, `DevSta` UnsupReq) although

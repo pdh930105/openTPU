@@ -1,0 +1,140 @@
+# The Alveo U50 (XCU50, 8 GB HBM2, two SLRs) as one wide slice: bcu1525-wg's design on the
+# bandwidth-rich card. One slice of WG 8 (P = 1 KiB a step on port W, 8 channels x 128 bytes), its
+# 8 channels virtual: one channel a HBM window of 1 GiB, the slice's whole 8 GiB. The channels'
+# bridge (otpu_hbm_ch) is on the HBM memory subsystem's AXI4 side (hbm_memory_subsystem_v2_0,
+# 512-bit SIs at aclk, the HBM's own 450 MHz hbm_aclk), not on a MIG: the U50 has no DDR4 and no
+# MIG (docs/alveo_u50.md).
+#
+# What the card is, and what the first image is not yet (2026-12-01, the target and the host stack
+# first, the bitstream next):
+#   - XCU50 is `xcu50-fsvh2104-2-e`, two SLRs (HBM2 in SLR0), 8 GB HBM2, ~316 GB/s, PCIe Gen3 x16.
+#     The Vitis platform's user region reports LUT 705,520, DSP 4,920, BRAM 1,116, FF 1,411,040.
+#     The 150 MHz U250 build uses 54% of those LUTs, 31% of the DSPs and 46% of the BRAMs, so the
+#     design fits; the 2 SLRs (vs the U250's 4) are the placement and timing risk.
+#   - The channel plan below is the first image's: 8 channels x 1 GiB, 128-byte beats, port W
+#     1 KiB/step. At 100 MHz that asks 102 GB/s of the HBM (12.8 GB/s a channel), inside its
+#     316 GB/s; at 150 MHz, 153.6 GB/s. Reaching that needs the channel bridge at 512 bits
+#     (otpu_hbm_ch is 256-bit today: 8 x 9.6 = 76.8 GB/s at 300 MHz aclk, the first image's
+#     ceiling). The wider bridge and the per-channel HBM ports are the second image's work.
+#   - AW 33 (8 GiB), CAW 23 (1 GiB a channel: make_wg.py's from channel_bytes). The host's DMA
+#     reaches channel j at j x 1 GiB, as the WG targets' layout has it.
+#
+# Not built or run yet: there is no boards/alveo-u50 bitstream. The target exists so that the
+# compiler, the ISA model and the host stack have the card's machine (8 GiB, AW 33) to build and
+# test against, and so that the bring-up image's numbers are already here.
+
+[target]
+name = "alveo-u50"
+kind = "fpga"
+platform_id = 9
+description = "Alveo U50 at WG 8: xcu50, 8 GB HBM2 (hbm_memory_subsystem), XDMA Gen3; 1 slice x 8 channels"
+
+[arch]
+S = 1
+D = 128
+MCOLS = 8                       # 8 physical MXU columns, 8 weight rows a step (WG 8)
+WG = 8
+ACT_BLOCKS = 128
+ACT_ROWS = 16
+TMEM_WORDS = 131072
+IMEM_WORDS = 32768
+AW = 33                         # DRAM addresses of 33 bits: the slice's 8 GiB
+DRAM_BYTES = 8589934592         # 8 GiB: the HBM2, 8 channels of 1 GiB
+BHW = 0                         # no bank-half window: the MIG map's bit does not exist on HBM
+LANES = 8
+PAIR = false                    # WG > 1: every MM in groups (GALL)
+DSTEP = true
+STREAM = true
+SEQ_WC = true
+OUTER = false                   # DeltaNet runs DSTEP, no VOP OUTER
+DSTEP2 = true
+KT = false                      # MM's K tail (CAPS2 bit5, docs/isa.md "K tail")
+ICACHE = false                  # IMEM holds the program (4096 instructions); variant ic: a cache
+
+[uarch]
+MXU_IMPL = 2
+MXU_CL = 16
+MXU_E = 8
+VPU_CL = 2
+ULANES = 8
+TMEM_IMPL = 3                   # one copy (the U250's pick too)
+TMEM_NSB = 2
+TMEM_RPL = true
+TMEM_TDP = true
+TMEM_GST = true
+TMEM_PMP = 1                    # pumped at 2x (core_clk2x: 300 MHz at 150)
+TMEM_STYLE = "ultra"
+IMEM_STYLE = "block"
+IMEM_WC_STYLE = "ultra"
+ACT_UCOLS = 0
+MXU_RF_STYLE = "distributed"
+RPB = 0
+WPB = 1
+WIN = 16
+FIFO_DEPTH = 2048               # the MXU's chunk FIFO, its lanes in UltraRAM
+MXU_FIFO_STYLE = "ultra"
+MXU_QD = 4
+QUANT_R1 = true
+QUANT_PW = 2
+TRACE_DEPTH = 16384             # the U50's two SLRs have room for it
+PQ_WIN = 1024
+CHASH = true
+NAT_APF = 8
+NAT_AD = 16
+NAT_RD = 16
+NAT_WPOST = true
+NAT_SWG = true
+NAT_FILL = false                # the HBM's AXI takes WSTRB
+NAT_XPOST = true
+NAT_RHB = true
+NAT_XSTG = 2                    # the adapters beside the slice (SLR1); the channels' AXI halves
+NAT_XSTG_P = 2                  #   go to their HBM ports through the bridges (otpu_hbm_ch N)
+SE_R = 2                        # two row groups on the stream engine
+DMA_DEPTH = 512                 # a DSTEP's read-ahead: 29 BRAM18 at any depth up to 512
+
+[tech]
+family = "xilinxus"
+part = "xcu50-fsvh2104-2-e"
+vendor = "xilinx"
+
+[platform]
+board = "alveo-u50"
+core_mhz = 100.0                # development builds first
+mem = "hbm"
+mem_ctrl = "hmss"               # hbm_memory_subsystem_v2_0 (no MIG on this card)
+hostcal = false
+channels_per_slice = 8
+channel_bytes = 1073741824      # a virtual channel: one HBM window of 1 GiB; the host's DMA
+                                # reaches channel j at j x this
+beat_bytes = 128
+host = "pcie"
+pcie_gen = 3
+pcie_lanes = 16
+# The co-simulation's channel model per virtual channel: 1/8 of the HBM2's ~316 GB/s, with HBM2
+# refresh on top and ~150 ns from the bridge's command to its data (the memory subsystem's
+# switch, the crossings). Estimates until the card measures them.
+sim_ch_gbps = 39.5
+sim_lat_ns = 150
+sim_refi_ns = 3900
+sim_rfc_ns = 260
+
+# ic: IMEM an instruction cache over the program in DRAM (otpu_seq ICACHE, docs/icache.md)
+[variants.ic]
+ICACHE = true
+IMEM_WORDS = 131072
+IMEM_WC_STYLE = "block"
+IC_LINES = 64
+
+# wmx: the wider MXU and the instruction cache (docs/wide_mxu.md)
+[variants.wmx]
+KT = true
+ICACHE = true
+IMEM_WORDS = 131072
+IMEM_WC_STYLE = "block"
+IC_LINES = 64
+VPU_CNS = 5
+MXU_PUMP = true
+WPB = 2                         # TMEM's second write a bank (port B at the odd fast edge)
+FSUM = true                     # EXP2SUB's fused row sums (otpu_vpu FSUM: the take an empty VOP)
+VSIG = true                     # VOP SIGMOID / SILU (otpu_se_comp SIG: four passes, not 6 / 7)
+VMAC = true                     # VOP MAC (otpu_vpu MAC: the DeltaNet's convolution a pass a tap)
