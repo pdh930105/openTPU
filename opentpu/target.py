@@ -182,7 +182,16 @@ BOARDS = {"ypcb-00338": ["boards/ypcb-00338/otpu_native_sys.sv",
                          "boards/bcu1525/otpu_bmc_watch.sv", "boards/bcu1525/otpu_bmc_uart.sv",
                          "boards/bcu1525/otpu_bcu_gov.sv", "boards/bcu1525/otpu_axil_off.sv",
                          "boards/bcu1525/otpu_axi_off.sv",
-                         "boards/bcu1525/otpu_fpga_top_bcu_wg.sv"]}
+                         "boards/bcu1525/otpu_fpga_top_bcu_wg.sv"],
+          # the Alveo U50 at WG 8 (boards/alveo-u50, targets/alveo-u50.toml): the same slice and
+          # pairs, the HBM variant of the top (OTPU_WG_HBM): no MIG and no hmux, the block
+          # design's SmartConnects take the host's DMA and the pairs to the HBM's pseudo-channels
+          "alveo-u50": ["mem/otpu_hbm_ch.sv", "mem/otpu_axi_rs.sv",
+                        "boards/bcu1525/otpu_mig_pair.sv", "boards/bcu1525/otpu_bcu_wg_sys.sv",
+                        "boards/bcu1525/otpu_bmc_watch.sv", "boards/bcu1525/otpu_bmc_uart.sv",
+                        "boards/bcu1525/otpu_bcu_gov.sv", "boards/bcu1525/otpu_axil_off.sv",
+                        "boards/bcu1525/otpu_axi_off.sv",
+                        "boards/bcu1525/otpu_fpga_top_bcu_wg.sv"]}
 
 
 class TargetError(ValueError):

@@ -52,24 +52,39 @@ if {[llength [get_debug_cores -quiet]]} { write_debug_probes -force $out/otpu.lt
 # writes it; docs/alveo_u250.md "Programming"): the same 128 MB, SPI x4, so its MCS comes out too.
 # WG_MCS_ADDR (wg_params.tcl) is where the shell bitstream starts: 0 on the BCU1525, 0x01002000 on
 # the U250, behind the write-protected golden (XRT writes the guard and the shell there).
-set mcs_addr ""
-if {[info exists ::env(OTPU_MCS_ADDR)]} {
-  set mcs_addr $::env(OTPU_MCS_ADDR)
-} elseif {[file exists $out/wg_params.tcl]} {
-  set fh [open $out/wg_params.tcl]; set wg_txt [read $fh]; close $fh
-  if {![regexp {set WG_MCS_ADDR (0x[0-9A-Fa-f]+)} $wg_txt -> mcs_addr]} {
-    # never fall back to 0 here: on the U250 that is the write-protected golden's slot, and
-    # writing the image there would destroy the recovery image
-    error "post_impl.tcl: $out/wg_params.tcl has no WG_MCS_ADDR (run make_wg.py again)"
+#
+# OTPU_NO_MCS=1 (the Alveo U50's run_vivado.sh sets it): only the .bit. The U50 image is a full
+# custom base image, and the card's flash layout there -- part, size, bus width and the base
+# image's address -- has not been read from the card (no JTAG, nothing written yet), so an .mcs
+# would be a guess that could overwrite something on the card. docs/alveo_u50.md section 7.
+if {[info exists ::env(OTPU_NO_MCS)] && $::env(OTPU_NO_MCS) eq "1"} {
+  puts "post_impl.tcl: OTPU_NO_MCS=1: the bitstream only ($out/otpu.bit), no $out/otpu.mcs"
+} else {
+  # the same reason: on the U50, make_wg.py's WG_MCS_ADDR is the U250's number, not a fact about
+  # this card, so only an address given explicitly may be used there
+  if {[string match *xcu50* [get_property PART [current_design]]]
+      && ![info exists ::env(OTPU_MCS_ADDR)]} {
+    error "post_impl.tcl: the Alveo U50's flash layout is unread (docs/alveo_u50.md section 7): set OTPU_NO_MCS=1, or give the address explicitly in OTPU_MCS_ADDR"
   }
-}
-if {$mcs_addr eq ""} {
-  # an output from before WG_MCS_ADDR: only the BCU1525's image goes at 0
-  if {[string match *xcu250* [get_property PART [current_design]]]} {
-    error "post_impl.tcl: no WG_MCS_ADDR and the U250's golden sits at 0 (run make_wg.py again)"
+  set mcs_addr ""
+  if {[info exists ::env(OTPU_MCS_ADDR)]} {
+    set mcs_addr $::env(OTPU_MCS_ADDR)
+  } elseif {[file exists $out/wg_params.tcl]} {
+    set fh [open $out/wg_params.tcl]; set wg_txt [read $fh]; close $fh
+    if {![regexp {set WG_MCS_ADDR (0x[0-9A-Fa-f]+)} $wg_txt -> mcs_addr]} {
+      # never fall back to 0 here: on the U250 that is the write-protected golden's slot, and
+      # writing the image there would destroy the recovery image
+      error "post_impl.tcl: $out/wg_params.tcl has no WG_MCS_ADDR (run make_wg.py again)"
+    }
   }
-  set mcs_addr 0x0
+  if {$mcs_addr eq ""} {
+    # an output from before WG_MCS_ADDR: only the BCU1525's image goes at 0
+    if {[string match *xcu250* [get_property PART [current_design]]]} {
+      error "post_impl.tcl: no WG_MCS_ADDR and the U250's golden sits at 0 (run make_wg.py again)"
+    }
+    set mcs_addr 0x0
+  }
+  write_cfgmem -force -format mcs -size 128 -interface SPIx4 -loadbit "up $mcs_addr $out/otpu.bit" $out/otpu.mcs
 }
-write_cfgmem -force -format mcs -size 128 -interface SPIx4 -loadbit "up $mcs_addr $out/otpu.bit" $out/otpu.mcs
 puts "bitstream: $out/otpu.bit"
 if {$wns < 0} { puts "WARNING: timing not met (WNS $wns ns) -- see reports/timing_summary.rpt" }

@@ -1,33 +1,35 @@
 # The Alveo U50 (XCU50, 8 GB HBM2, two SLRs) as one wide slice: bcu1525-wg's design on the
 # bandwidth-rich card. One slice of WG 8 (P = 1 KiB a step on port W, 8 channels x 128 bytes), its
-# 8 channels virtual: one channel a HBM window of 1 GiB, the slice's whole 8 GiB. The channels'
-# bridge (otpu_hbm_ch) is on the HBM memory subsystem's AXI4 side (hbm_memory_subsystem_v2_0,
-# 512-bit SIs at aclk, the HBM's own 450 MHz hbm_aclk), not on a MIG: the U50 has no DDR4 and no
-# MIG (docs/alveo_u50.md).
+# 8 channels virtual: the card's 8 GiB of HBM2, 1 GiB a channel. The channels' bridge
+# (otpu_hbm_ch) is on the HBM IP's AXI3 side (hbm:1.0, 256-bit SAXI ports at aclk), not on a MIG:
+# the U50 has no DDR4 and no MIG (docs/alveo_u50.md).
 #
-# What the card is, and what the first image is not yet (2026-12-01, the target and the host stack
-# first, the bitstream next):
+# What the card is, and what the first image is (2026-12-02):
 #   - XCU50 is `xcu50-fsvh2104-2-e`, two SLRs (HBM2 in SLR0), 8 GB HBM2, ~316 GB/s, PCIe Gen3 x16.
-#     The Vitis platform's user region reports LUT 705,520, DSP 4,920, BRAM 1,116, FF 1,411,040.
-#     The 150 MHz U250 build uses 54% of those LUTs, 31% of the DSPs and 46% of the BRAMs, so the
-#     design fits; the 2 SLRs (vs the U250's 4) are the placement and timing risk.
+#     The full part is LUT 871,680, DSP 5,952, BRAM 1,344, FF 1,743,360, URAM 640 (the Vitis
+#     platform's user region, shell excluded, is LUT 705,520 / DSP 4,920 / BRAM 1,116). This is a
+#     full custom bitstream, so the full part is the budget. The 100 MHz image synthesizes to
+#     452,430 LUTs (52% of the part), 566,540 FFs (33%), 1,504 DSPs (25%), 416.5 BRAM36 (31%) and
+#     156 URAMs (24%): it fits, and the 2 SLRs (vs the U250's 4) are the placement and timing risk.
 #   - The channel plan below is the first image's: 8 channels x 1 GiB, 128-byte beats, port W
 #     1 KiB/step. At 100 MHz that asks 102 GB/s of the HBM (12.8 GB/s a channel), inside its
 #     316 GB/s; at 150 MHz, 153.6 GB/s. Reaching that needs the channel bridge at 512 bits
 #     (otpu_hbm_ch is 256-bit today: 8 x 9.6 = 76.8 GB/s at 300 MHz aclk, the first image's
 #     ceiling). The wider bridge and the per-channel HBM ports are the second image's work.
 #   - AW 33 (8 GiB), CAW 23 (1 GiB a channel: make_wg.py's from channel_bytes). The host's DMA
-#     reaches channel j at j x 1 GiB, as the WG targets' layout has it.
+#     reaches channel j at j x 1 GiB, as the WG targets' layout has it. A pair's two channels
+#     interleave at 4 KiB and are striped across the port's 8 HBM pseudo-channels (128 MiB in each
+#     256 MiB one), not four contiguous ones.
 #
-# Not built or run yet: there is no boards/alveo-u50 bitstream. The target exists so that the
-# compiler, the ISA model and the host stack have the card's machine (8 GiB, AW 33) to build and
-# test against, and so that the bring-up image's numbers are already here.
+# The block design (boards/alveo-u50/vivado/bd_wg_u50.tcl), the 2-SLR constraints and the 100 MHz
+# image are in (routed with DRC 0 and WNS +0.002 ns; docs/alveo_u50.md section 6.4). Nothing has
+# been run on the card: the U50 has no JTAG (docs/alveo_u50.md).
 
 [target]
 name = "alveo-u50"
 kind = "fpga"
 platform_id = 9
-description = "Alveo U50 at WG 8: xcu50, 8 GB HBM2 (hbm_memory_subsystem), XDMA Gen3; 1 slice x 8 channels"
+description = "Alveo U50 at WG 8: xcu50, 8 GB HBM2 (hbm:1.0), XDMA Gen3; 1 slice x 8 channels"
 
 [arch]
 S = 1
@@ -101,7 +103,7 @@ vendor = "xilinx"
 board = "alveo-u50"
 core_mhz = 100.0                # development builds first
 mem = "hbm"
-mem_ctrl = "hmss"               # hbm_memory_subsystem_v2_0 (no MIG on this card)
+mem_ctrl = "hmss"               # hbm:1.0 (no MIG on this card)
 hostcal = false
 channels_per_slice = 8
 channel_bytes = 1073741824      # a virtual channel: one HBM window of 1 GiB; the host's DMA

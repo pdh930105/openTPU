@@ -1,14 +1,22 @@
 // Lint-only stand-in for the Vivado-generated wrapper of the WG build's block design
-// (boards/bcu1525/vivado/bd_wg.tcl): the ports as bd_wg.tcl declares them, no behaviour.
-// tests/test_bcuwg_build.py lints otpu_fpga_top_bcu_wg against it; Vivado builds with the real
-// otpu_bdw_wrapper.v. The DMA masters (M_AXI_DMA<d>, sc_dma's; M_AXI_H<d>, sc_h's: 512 bits at
-// aclk) have no IDs and no burst / lock / cache / prot / qos / region signals (the top leaves their
-// size signals unconnected: not listed); the slaves S_AXI_H<d> (no IDs) and S_AXI_P<d> (4 ID bits)
-// take size and burst; addresses: M_AXI_DMA's 64 bits, M_AXI_H's and the slaves' OTPU_WG_STUB_MAW
-// (the MIGs' AxiAddressWidth: 33 on the BCU1525's 8 GB DIMMs, 34 on the Alveo U250's 16 GB ones).
-// Each DIMM's MIG interface is OTPU_WG_ECC's (the U250's 72-bit ECC RDIMMs: 72 data bits, 18
-// strobe pairs, par; one rank, so one clock pair, CKE, chip select and ODT) or else the BCU1525's
-// single-rank x8 UDIMMs (one clock pair, chip select, CKE and ODT, DM).
+// (boards/bcu1525/vivado/bd_wg.tcl, or the Alveo U50's boards/alveo-u50/vivado/bd_wg_u50.tcl):
+// the ports as the block design declares them, no behaviour. tests/test_bcuwg_build.py lints
+// otpu_fpga_top_bcu_wg against it; Vivado builds with the real otpu_bdw_wrapper.v. The DMA masters
+// (M_AXI_DMA<d>, sc_dma's) have no IDs and no burst / lock / cache / prot / qos / region signals
+// (the top leaves their size signals unconnected: not listed); the slaves S_AXI_H<d> (no IDs) and
+// S_AXI_P<d> (4 ID bits) take size and burst; addresses: M_AXI_DMA's 64 bits, the slaves'
+// OTPU_WG_STUB_MAW (the MIGs' AxiAddressWidth: 33 on the BCU1525's 8 GB DIMMs, 34 on the Alveo
+// U250's 16 GB ones, 33 on the U50's HBM).
+//
+// The DDR4 boards: each DIMM's MIG interface is OTPU_WG_ECC's (the U250's 72-bit ECC RDIMMs: 72
+// data bits, 18 strobe pairs, par; one rank, so one clock pair, CKE, chip select and ODT) or else
+// the BCU1525's single-rank x8 UDIMMs (one clock pair, chip select, CKE and ODT, DM); its pair
+// reaches it through otpu_mig_hmux (M_AXI_H<d>, aclk).
+//
+// The Alveo U50 (OTPU_WG_HBM): no DDR4 pins, no MIG, no hmux; the card's 100 MHz CMC clock
+// (cmc_clk_clk_p/n, the fabric clock: the PCIe reference feeds XDMA only) and the block design's
+// HBM telemetry (hbm_done0/1, hbm_cattrip0/1, hbm_temp0/1) and its per-port reset (sc_rstn<d>).
+// The pair's port (S_AXI_P<d>) and the host's (S_AXI_H<d>) go straight to sc_p<d>'s two slaves.
 // acc_clk2x is the clock wizard's output unbuffered (the top makes acc_clk2x and acc_clk from it).
 `ifndef OTPU_WG_STUB_MAW
 `define OTPU_WG_STUB_MAW 33
@@ -21,6 +29,12 @@ module otpu_bdw_wrapper #(parameter int PCIE_LANES = 16, parameter int AXB = 512
   output logic        xdma_aresetn, temp_alarm, ot_alarm,
 `ifdef OTPU_WG_X2
   output logic        init_clk,
+`endif
+`ifdef OTPU_WG_HBM
+  input  logic        cmc_clk_clk_p, cmc_clk_clk_n,
+  output logic        hbm_done0, hbm_done1, hbm_cattrip0, hbm_cattrip1,
+  output logic [6:0]  hbm_temp0, hbm_temp1,
+  input  logic        sc_rstn0, sc_rstn1, sc_rstn2, sc_rstn3,
 `endif
   output logic [9:0]  device_temp,
 `define STUB_L(P) \
@@ -41,6 +55,25 @@ module otpu_bdw_wrapper #(parameter int PCIE_LANES = 16, parameter int AXB = 512
   output logic            P``_awready, P``_arready, P``_wready, P``_bvalid, P``_rvalid, P``_rlast, \
   output logic [1:0]      P``_bresp, P``_rresp, \
   output logic [DW-1:0]   P``_rdata
+`ifdef OTPU_WG_HBM
+// the HBM has no DDR4 pins (its I/O is inside the block design)
+`define STUB_DDR(D)
+`define STUB_D(D) \
+  output logic [63:0]  M_AXI_DMA``D``_awaddr, M_AXI_DMA``D``_araddr, \
+  output logic [7:0]   M_AXI_DMA``D``_awlen, M_AXI_DMA``D``_arlen, \
+  output logic         M_AXI_DMA``D``_awvalid, M_AXI_DMA``D``_arvalid, M_AXI_DMA``D``_wvalid, \
+  output logic         M_AXI_DMA``D``_wlast, M_AXI_DMA``D``_bready, M_AXI_DMA``D``_rready, \
+  output logic [AXB-1:0]   M_AXI_DMA``D``_wdata, \
+  output logic [AXB/8-1:0] M_AXI_DMA``D``_wstrb, \
+  input  logic         M_AXI_DMA``D``_awready, M_AXI_DMA``D``_arready, M_AXI_DMA``D``_wready, \
+  input  logic         M_AXI_DMA``D``_bvalid, M_AXI_DMA``D``_rvalid, M_AXI_DMA``D``_rlast, \
+  input  logic [1:0]   M_AXI_DMA``D``_bresp, M_AXI_DMA``D``_rresp, \
+  input  logic [AXB-1:0]   M_AXI_DMA``D``_rdata, \
+  `STUB_S(S_AXI_H``D, AXB, 0), \
+  `STUB_S(S_AXI_P``D, 512, 4), \
+  input  logic [3:0]  S_AXI_P``D``_awid, S_AXI_P``D``_arid, \
+  output logic [3:0]  S_AXI_P``D``_bid, S_AXI_P``D``_rid
+`else
 `ifdef OTPU_WG_ECC
 // the MIG's RDIMM ports (72 data bits, 18 strobe pairs, par; one rank: CS_WIDTH, CKE_WIDTH and
 // ODT_WIDTH 1, DataMask NONE, so ck_t/c, cke, cs_n and odt are one bit each, as the U250's probe)
@@ -93,6 +126,7 @@ module otpu_bdw_wrapper #(parameter int PCIE_LANES = 16, parameter int AXB = 512
   `STUB_S(S_AXI_P``D, 512, 4), \
   input  logic [3:0]  S_AXI_P``D``_awid, S_AXI_P``D``_arid, \
   output logic [3:0]  S_AXI_P``D``_bid, S_AXI_P``D``_rid
+`endif
   `STUB_L(M_AXI_CTL),
   `STUB_L(M_AXI_BMC),
   `STUB_L(M_AXI_GOV),

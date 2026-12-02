@@ -24,6 +24,8 @@ def _top_ports(ecc: bool = False, nobmc: bool = False) -> dict[str, int]:
     nobmc: the U250's OTPU_WG_NOBMC (no LEDs, UART or BMC UART)."""
     src = TOP.read_text()
     src = re.sub(r"`ifdef OTPU_WG_X2.*?`endif", "", src, flags=re.S)
+    # the U50's HBM variant (the CMC clock, the CATTRIP strap): not the DDR4 boards' ports
+    src = re.sub(r"`ifdef OTPU_WG_HBM\n.*?`endif", "", src, flags=re.S)
     if nobmc:
         src = re.sub(r"`ifndef OTPU_WG_NOBMC\n.*?`endif\n", "", src, flags=re.S)
     # the DIMM ports' two variants (the same ifdef also picks the block design's connections)
@@ -1367,6 +1369,7 @@ def test_wg_step_bd(tmp_path, log, rc):
 
 U250 = ROOT / "boards" / "alveo-u250"
 U250_XSA = Path("/opt/xilinx/platforms/xilinx_u250_gen3x16_xdma_4_1_202210_1/hw/hw.xsa")
+U50 = ROOT / "boards" / "alveo-u50"
 
 
 def test_u250_pins_are_generated_and_cover_the_top(tmp_path):
@@ -1433,6 +1436,135 @@ def test_make_wg_u250_parameters(tmp_path):
     pi = (BCU / "vivado" / "post_impl.tcl").read_text()
     assert 'loadbit "up $mcs_addr $out/otpu.bit"' in pi
     assert "set WG_MCS_ADDR (0x[0-9A-Fa-f]+)" in pi
+
+
+def test_make_wg_u50_parameters(tmp_path):
+    """make_wg.py --target alveo-u50: the XCU50's 8 GB of HBM2 through AMD's plain hbm IP (no
+    MIG, no hmux), WG 8 at S 1 with CAW 23 (1 GiB a channel), the slice in SLR1, the part's two
+    SLRs, OTPU_WG_HBM and the board's own block design and constraint files."""
+    out = tmp_path / "wg"
+    r = subprocess.run([sys.executable, str(BCU / "scripts" / "make_wg.py"), str(out),
+                        "--target", "alveo-u50"], check=True, capture_output=True, text=True)
+    assert "slice in SLR1" in r.stdout and "CAW 23" in r.stdout
+    vh = (out / "otpu_bcu_wg_defines.vh").read_text()
+    for d in ("`define OTPU_WG_CAW 23\n", "`define OTPU_WG_BHW 0\n", "`define OTPU_WG_S 1\n",
+              "`define OTPU_WG_SLRS 2\n", "`define OTPU_WG_DMAP 8'hE4\n",
+              "`define OTPU_WG_HBM\n", "`define OTPU_WG_NOBMC\n",
+              "`define OTPU_WG_PLATFORM 9\n"):
+        assert d in vh, d
+    assert "`define OTPU_WG_ECC" not in vh        # HBM, not the RDIMMs' 72 data bits
+    tcl = (out / "wg_params.tcl").read_text()
+    for s in ("set RLY 55555555\n", "set WG_SLR 1\n", "set WG_SLRS [list 1]\n", "set WG_S 1\n",
+              "set WG_CAW 23\n", "set WG_PART xcu50-fsvh2104-2-e\n",
+              "set WG_CONS boards/alveo-u50/constraints\n", "set WG_XDC alveo_u50\n",
+              "set WG_BD boards/alveo-u50/vivado/bd_wg_u50.tcl\n", "set WG_HBM 1\n",
+              'set WG_PLACE_PRE ""\n', "set WG_MAW 33\n",
+              "set WG_MEM_TYPE HBM2\n", "set WG_MEM_PART -\n", "set WG_DATA_W 64\n",
+              "set WG_ECC false\n"):
+        assert s in tcl, s
+    rtl = re.search(r"set RTL \[list (.*)\]", tcl).group(1).split()
+    assert rtl == [f"rtl/{f}" for f in T.sources("alveo-u50")]
+    assert "rtl/boards/bcu1525/otpu_mig_hmux.sv" not in rtl     # the SmartConnects take its place
+    assert rtl[-1] == "rtl/boards/bcu1525/otpu_fpga_top_bcu_wg.sv"
+    assert all((ROOT / f).exists() for f in rtl)
+
+
+def test_make_wg_u50_slr_and_refusals(tmp_path):
+    """The U50's slice may go in either of its two SLRs and not past them; --plan is not a U50
+    option (one slice)."""
+    for slr in (0, 1):
+        out = tmp_path / f"slr{slr}"
+        subprocess.run([sys.executable, str(BCU / "scripts" / "make_wg.py"), str(out),
+                        "--target", "alveo-u50", "--slr", str(slr)], check=True, capture_output=True)
+        tcl = (out / "wg_params.tcl").read_text()
+        assert f"set WG_SLR {slr}\n" in tcl and f"set WG_SLRS [list {slr}]\n" in tcl
+    r = subprocess.run([sys.executable, str(BCU / "scripts" / "make_wg.py"), str(tmp_path / "x"),
+                        "--target", "alveo-u50", "--slr", "2"], capture_output=True, text=True)
+    assert r.returncode != 0 and "SLRs are 0, 1" in r.stderr
+
+
+def test_u50_top_lints_against_the_block_designs_ports(have_verilator, tmp_path):
+    """Verilator lint of otpu_fpga_top_bcu_wg at the U50's defines (OTPU_WG_HBM: no DDR4 pins,
+    no MIG, no hmux; the HBM's telemetry and per-port resets; OTPU_WG_SLRS 2) against the block
+    design's HBM wrapper (33-bit addresses): no error, no warning in the WG files but the
+    flip-flops' initial values."""
+    subprocess.run([sys.executable, str(BCU / "scripts" / "make_wg.py"), str(tmp_path),
+                    "--target", "alveo-u50"], check=True, capture_output=True)
+    rtl = [str(ROOT / "rtl" / f) for f in T.sources("alveo-u50")]
+    r = subprocess.run(
+        ["verilator", "--lint-only", "-Wall", "-Wno-fatal", "-Wno-UNUSEDSIGNAL", "-Wno-UNUSEDPARAM",
+         "-Wno-DECLFILENAME", "-Wno-PINCONNECTEMPTY", "-Wno-GENUNNAMED", "-Wno-VARHIDDEN",
+         "-DSYNTHESIS", "-DOTPU_FPGA_INIT", "-DOTPU_WG_STUB_MAW=33",
+         "--top-module", "otpu_fpga_top_bcu_wg",
+         str(BCU / "sim" / "unisim_dsp48e2_stub.sv"), str(BCU / "sim" / "unisim_stubs.sv"),
+         str(tmp_path / "otpu_bcu_wg_defines.vh"), *rtl,
+         str(BCU / "sim" / "otpu_bdw_wrapper_stub.sv")], capture_output=True, text=True)
+    msgs = [m for m in (r.stdout + r.stderr).splitlines() if m.startswith("%")]
+    assert not [m for m in msgs if m.startswith("%Error")], msgs[:20]
+    wg = ("otpu_fpga_top_bcu_wg.sv", "otpu_bcu_wg_sys.sv", "otpu_mig_pair.sv")
+    bad = [m for m in msgs if any(f in m for f in wg) and "PROCASSINIT" not in m]
+    assert not bad, bad[:20]
+
+
+def test_u50_run_vivado_and_makefile_take_the_u50():
+    """boards/alveo-u50/run_vivado.sh runs the BCU1525 WG flow on the U50's part (WG_TARGET
+    defaults to alveo-u50 and takes its variants) at the low-load defaults (JOBS 2,
+    SYNTH_THREADS 4, CORE_MHZ 100); the Makefile passes its python and the target."""
+    rv = (U50 / "run_vivado.sh").read_text()
+    assert 'tname="${WG_TARGET:-alveo-u50}"' in rv
+    assert 'case "${tname%%:*}" in alveo-u50) ;; *)' in rv
+    assert "-tclargs xcu50-fsvh2104-2-e" in rv
+    assert 'JOBS:-2' in rv and 'SYNTH_THREADS:-4' in rv and 'CORE_MHZ:-100' in rv
+    assert "boards/bcu1525/vivado/create_project_wg.tcl" in rv
+    assert "boards/bcu1525/scripts/make_wg.py" in rv
+    assert "OTPU_WG_OUT" in rv and "STEP=bd" in rv and "bd_wg_u50:" in rv
+    mk = (U50 / "Makefile").read_text()
+    assert "CORE_MHZ ?= 100" in mk and "JOBS ?= 2" in mk and "SYNTH_THREADS ?= 4" in mk
+    assert "PYTHON=$(PYTHON)" in mk and "OUT_DIR=$(OUT)" in mk
+    assert "OTPU_NO_MCS" in rv and "OTPU_NO_MCS" in mk      # the .bit only: the flash is unread
+    assert "no $(MCS)" in mk                                # make program refuses without one
+    assert "xbmgmt program" in mk and "JTAG" not in mk.replace("NO JTAG", "")
+    # the target and its variant pass the script's check
+    line = next(l for l in rv.splitlines() if l.startswith('case "${tname'))
+    for name, ok in (("alveo-u50", True), ("alveo-u50:bhw", True), ("alveo-u50-x", False)):
+        r = subprocess.run(["bash", "-c", f"tname='{name}'; {line}; echo PASSED"],
+                           capture_output=True, text=True)
+        assert ("PASSED" in r.stdout) == ok and (r.returncode == 0) == ok, name
+
+
+def test_post_impl_does_not_guess_the_u50_flash_address():
+    """The U50's flash layout is unread (docs/alveo_u50.md section 7), so post_impl.tcl's .mcs path
+    refuses without an explicit OTPU_MCS_ADDR rather than taking make_wg.py's U250 value, and the
+    U50 build defaults to OTPU_NO_MCS=1 (the .bit only)."""
+    pi = (BCU / "vivado" / "post_impl.tcl").read_text()
+    assert "OTPU_NO_MCS" in pi and "OTPU_MCS_ADDR" in pi
+    assert re.search(r"string match \*xcu50\* \[get_property PART", pi)
+    assert pi.index("the Alveo U50's flash layout is unread") < pi.index("write_cfgmem")
+    assert "set WG_MCS_ADDR (0x[0-9A-Fa-f]+)" in pi       # the U250's/BCU1525's, still read
+
+
+def test_u50_floorplan_top_and_bd_tcl():
+    """alveo_u50_wg_floorplan.tcl: one pblock for u_sys/u_board and the 8 bridge core halves in
+    WG_SLR (1 by default, the two SLRs only), the MXU DSPs' columns nested; the U50 top's HBM
+    levels (no DCIRESETs) and bd_wg_u50.tcl's HBM/XDMA configuration."""
+    fp = (U50 / "constraints" / "alveo_u50_wg_floorplan.tcl").read_text()
+    assert "resize_pblock $pb -add SLR$fp_slr" in fp
+    assert "get_cells -quiet u_sys/u_board" in fp
+    assert "u_sys/g_ch[*].u_br/u_cs" in fp
+    assert "proc ::otpu::fp_mxu" in fp
+    assert "alveo_u50_wg_floorplan" in fp and "incr ::otpu::ok(alveo_u50_wg_floorplan)" in fp
+    tp = (U50 / "constraints" / "alveo_u50_wg_top.tcl").read_text()
+    assert "hbm_done_s_reg[0]" in tp and "hbm_trip_s_reg[0]" in tp
+    assert "dci" not in tp.lower()
+    assert "alveo_u50_wg_top" in tp and "incr ::otpu::ok(alveo_u50_wg_top)" in tp
+    bd = (U50 / "vivado" / "bd_wg_u50.tcl").read_text()
+    assert 'ip_vlnv hbm]' in bd and "USER_APB_EN {false}" in bd
+    assert "NUM_SI {2} CONFIG.NUM_MI {8} CONFIG.NUM_CLKS {2}" in bd
+    assert "CONFIG.pl_link_cap_max_link_width \"X$PCIE_LANES\"" in bd
+    assert "PCIE4C_X1Y0" in bd and "CONFIG.en_gt_selection" not in bd
+    # the HBM build emits WG_BD/WG_HBM and no MIG/hmux RTL
+    wg = (BCU / "scripts" / "make_wg.py").read_text()
+    assert "OTPU_WG_HBM" in wg and "WG_BD" in wg and "set WG_HBM" in wg
 
 
 def test_make_wg_u250_slr_and_refusals(tmp_path):

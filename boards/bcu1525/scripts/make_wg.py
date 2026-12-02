@@ -51,7 +51,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import bcu_fp                                      # noqa: E402
 
 TARGET = "bcu1525-wg"
-TARGETS = ("bcu1525-wg", "bcu1525-s2", "bcu1525-x2", "alveo-u250")
+TARGETS = ("bcu1525-wg", "bcu1525-s2", "bcu1525-x2", "alveo-u250", "alveo-u50")
 VCO_MHZ = 1200                                     # bd_wg.tcl's clock wizard
 
 # The cards (the targets' [platform] board). dimm_slr: DIMM C0 .. C3's SLRs (rly_for's, the
@@ -60,7 +60,9 @@ VCO_MHZ = 1200                                     # bd_wg.tcl's clock wizard
 # prefix (WG_XDC: <xdc>_wg_pins.xdc, _wg_clocks.xdc, _wg_floorplan.tcl, _wg_top.tcl); top: the
 # RTL top; the MIG's DIMM (bd_wg.tcl's MIG_CFG) and its AXI address width (the same as the top's
 # MAW: make_wg checks it); nslr: the part's SLRs (the top's DCIRESETs, OTPU_WG_SLRS). no_bmc: the
-# card has no LEDs, USB UART or BMC UART (OTPU_WG_NOBMC).
+# card has no LEDs, USB UART or BMC UART (OTPU_WG_NOBMC). bd: the block design (default
+# boards/bcu1525/vivado/bd_wg.tcl); hbm: the Alveo U50 (no MIG; OTPU_WG_HBM, WG_HBM 1, and
+# WG_PLACE_PRE empty: no clk300_1 BUFG to place).
 BOARDS = {
     # the VCU1525 (BCU1525): VU9P, three SLRs; C1 and C2 in SLR1 with PCIe; four 8 GB UDIMMs
     "bcu1525-wg": dict(part="xcvu9p-fsgd2104-2L-e", cons="boards/bcu1525/constraints",
@@ -77,6 +79,18 @@ BOARDS = {
                        mig=dict(mem_type="RDIMMs", mem_part="MTA18ASF2G72PZ-2G3",
                                 data_w=72, dm="NONE", ecc="true", axi_aw=34),
                        no_bmc=True),
+    # the Alveo U50: XCU50, two SLRs (HBM2 and PCIe in SLR0), 8 GB of HBM2 through AMD's "hbm"
+    # IP (no MIG and no DDR4), the first image's slice in SLR1. bd_wg_u50.tcl is the block
+    # design; the "mig" entry is only the AXI address width (33) and no ECC. mcs_addr is the
+    # U250's and unused: the U50 build sets OTPU_NO_MCS=1 (its flash layout is unread;
+    # docs/alveo_u50.md section 7).
+    "alveo-u50": dict(part="xcu50-fsvh2104-2-e", cons="boards/alveo-u50/constraints",
+                      xdc="alveo_u50", top="otpu_fpga_top_bcu_wg", dimm_slr=(0, 0, 0, 0), slrs=(0, 1),
+                      slr=1, nslr=2, mcs_addr="0x01002000", hbm=True,
+                      bd="boards/alveo-u50/vivado/bd_wg_u50.tcl",
+                      mig=dict(mem_type="HBM2", mem_part="-", data_w=64, dm="NONE",
+                               ecc="false", axi_aw=33),
+                      no_bmc=True),
 }
 
 
@@ -118,8 +132,9 @@ def main() -> int:
     ap.add_argument("out", type=Path)
     ap.add_argument("--core-mhz", type=float)
     ap.add_argument("--set", action="append", default=[], metavar="K=V")
-    ap.add_argument("--slr", type=int, default=2,
-                    help="the slice's SLR (0-2 on the BCU1525, 0-3 on the Alveo U250)")
+    ap.add_argument("--slr", type=int, default=None,
+                    help="the slice's SLR (bcu1525-wg 0-2, alveo-u250 0-3, alveo-u50 0-1; "
+                         "the board's default)")
     ap.add_argument("--rly", help="N0,N1,N2,N3 (default: --slr's)")
     ap.add_argument("--target", default=TARGET,
                     help=f"{' or '.join(TARGETS)}, or a variant ({TARGET}:bhw)")
@@ -131,6 +146,8 @@ def main() -> int:
                          f"of it")
     t = T.load(a.target)
     bd = BOARDS[t.platform["board"]]
+    if a.slr is None:
+        a.slr = bd.get("slr", 2)
     if a.slr not in bd["slrs"]:
         raise SystemExit(f"make_wg.py: --slr {a.slr}: {t.platform['board']}'s SLRs are "
                          f"{', '.join(map(str, bd['slrs']))}")
@@ -182,6 +199,8 @@ def main() -> int:
         f"`define OTPU_WG_DMAP 8'h{dmap:02X}\n"
         + ("`define OTPU_WG_ECC\n" if mig["data_w"] == 72 else "")
         + ("`define OTPU_WG_NOBMC\n" if bd["no_bmc"] else "")
+        # the HBM variant of the top (the Alveo U50: no DDR4 pins, no MIG, no hmux)
+        + ("`define OTPU_WG_HBM\n" if bd.get("hbm") else "")
         # the image's identity for the governor (answered in SAFE: otpu_bcu_gov's IMAGE words)
         + f"`define OTPU_WG_PLATFORM {int(bp['PLATFORM'])}\n"
         f"`define OTPU_WG_CFG_HASH 32'h{bp['ARCH_HASH']:08X}\n"
@@ -198,6 +217,9 @@ def main() -> int:
         f"set WG_DMAP {dmap:02X}\nset WG_CAW {cw}\n"
         + f"set WG_PART {bd['part']}\nset WG_CONS {bd['cons']}\nset WG_XDC {bd['xdc']}\n"
         + f"set WG_TOP {bd['top']}\n"
+        + f"set WG_BD {bd.get('bd', 'boards/bcu1525/vivado/bd_wg.tcl')}\n"
+        + f"set WG_HBM {1 if bd.get('hbm') else 0}\n"
+        + ("set WG_PLACE_PRE \"\"\n" if bd.get("hbm") else "")
         + f"set WG_BOARD {t.platform['board']}\nset WG_MAW {mig['axi_aw']}\n"
         + f"set WG_MEM_TYPE {mig['mem_type']}\nset WG_MEM_PART {mig['mem_part']}\n"
         + f"set WG_DATA_W {mig['data_w']}\nset WG_DM {mig['dm']}\nset WG_ECC {mig['ecc']}\n"

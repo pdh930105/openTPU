@@ -69,6 +69,22 @@ Its variants are the BCU1525 WG ones (`:kt`, `:bhw`, `:bhw16`, `:ic`, `:wmx`): t
 the DIMMs' banks and the ISA, not the card. The part is `xcu250-figd2104-2L-e`, one DIMM a SLR
 (C0 SLR0 .. C3 SLR3), and the build is `boards/alveo-u250/` over the BCU1525's scripts.
 
+## The Alveo U50's target
+
+The Alveo U50 (XCU50, 8 GB HBM2, two SLRs) is the same WG slice on the HBM card: one slice at
+WG 8, 8 channels of 128-byte beats, one channel a HBM window of 1 GiB, on AMD's plain `hbm:1.0`
+behind four per-port SmartConnects ([alveo_u50.md](alveo_u50.md)). `targets/alveo-u50.toml`:
+
+| Target | Platform id | What | Memory | Docs |
+|---|---:|---|---|---|
+| `alveo-u50` | 9 | one slice at MCOLS 8 (WG 8), 8 channels, 1 GiB each; 33-bit DRAM addresses, 8 GiB | HBM2 (`hbm:1.0`, 32 pseudo-channels, 8 a port), no MIG | [alveo_u50.md](alveo_u50.md) |
+
+Its variants are the BCU1525 WG ones too (`:bhw`, ...): about the ISA, not the card. The part is
+`xcu50-fsvh2104-2-e`; this is a **full custom** bitstream (our own XDMA and HBM IP, not the Vitis
+shell), so the whole part is the budget. The 100 MHz image is built (synthesis 52 % of the part;
+routed with DRC 0 and WNS +0.002 ns, in the 300 MHz SmartConnect); the build is
+`boards/alveo-u50/` over the BCU1525's scripts.
+
 ## The four layers of a target
 
 | Section | What | Who depends on it |

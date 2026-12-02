@@ -31,6 +31,19 @@
 // moved to bit 12 (remap), and it goes to DIMM DMAP[2 i +: 2]'s path (g_dma: slot_of). The hmuxes
 // take the host's ID at bit 0 (HB), the pairs' four channels the top two bits.
 //
+// HBM (OTPU_WG_HBM, targets/alveo-u50.toml; docs/alveo_u50.md): the Alveo U50's 8 GB HBM2 in place
+// of the four DIMMs (boards/alveo-u50/vivado/bd_wg_u50.tcl). There are no DDR4 pins and no MIG: the
+// block design holds AMD's "hbm" IP (32 AXI3 256-bit pseudo-channels, 256 MiB each, at fixed global
+// addresses) behind four SmartConnects, one a port (sc_p<d>, 8 pseudo-channels at d x 2 GiB). The
+// top's four ports keep the WG layout: virtual channel j = 2 d + s of 2^CL bytes (CL = CAW + 7) is
+// pair-local byte {o[CL-1:12], s, o[11:0]} (otpu_mig_pair, unchanged) at d x 2^31 + that, so the
+// 33-bit card address d x 2 GiB + k x 256 MiB decodes pseudo-channel 8 d + k. The host's DMA takes
+// the same permutation (remap) and the same d x 2^31, and is S_AXI_H<d>, the second slave of
+// sc_p<d> (at xdma_aclk; the SmartConnect crosses): no otpu_mig_hmux, the pair's port is
+// S_AXI_P<d> itself. HBM initializes itself (USER_APB_EN false): the top reports apb_complete_0/1
+// as calib (all four ports up when both stacks are), so the governor's DIMMs become the four
+// ports; mig_rst has no meaning and the DCI reset is not needed (no DDR4 banks).
+//
 // Clocks (bd_wg.tcl): core_clk (CORE_KHZ: the governor, the gates, the control side), acc_clk and
 // acc_clk2x (core_clk's and twice it, behind the sequencer's enable: the accelerator's, TMEM_PMP
 // 1; both from the MMCM's 2x output through a BUFGCE_DIV pair here, /2 and /1 on one enable, and
@@ -90,6 +103,7 @@ module otpu_fpga_top_bcu_wg #(
   parameter int ACC_RA     = S == 2 ? 2 : 0 // acc_rst's last stages in acc_clk (0: all core_clk's)
 ) (
   // ---- board
+`ifndef OTPU_WG_HBM
   input  logic        clk300_0_p,
   input  logic        clk300_0_n,
   input  logic        clk300_1_p,
@@ -98,11 +112,17 @@ module otpu_fpga_top_bcu_wg #(
   input  logic        clk300_2_n,
   input  logic        clk300_3_p,
   input  logic        clk300_3_n,
+`endif
 `ifndef OTPU_WG_NOBMC
   output logic [2:0]  led,
   output logic        uart_tx,
   output logic        bmc_tx,               // the board management controller's UART (BB19 / BA19)
   input  logic        bmc_rx,
+`endif
+`ifdef OTPU_WG_HBM
+  // the HBM stacks' CATTRIP (J18, LVCMOS18): the card requires it driven, DRC PPURQ-1. AMD's
+  // HBM example ties it low through an OBUF. The telemetry is hbm_cattrip0/1 below, not this pin.
+  output logic        hbm_cattrip_output,
 `endif
 `ifdef OTPU_WG_X2
   // x2: the same S=2 card plus the two QSFP28 links. U9 alone supplies both quads' reference;
@@ -114,6 +134,11 @@ module otpu_fpga_top_bcu_wg #(
   output wire        qsfp0_resetl, qsfp0_lpmode, qsfp0_modsell,
   output wire        qsfp1_resetl, qsfp1_lpmode, qsfp1_modsell,
 `endif
+`ifdef OTPU_WG_HBM
+  // the card's own 100 MHz CMC clock (G17/G16): the fabric clock, independent of the PCIe link
+  input  logic        cmc_clk_p,
+  input  logic        cmc_clk_n,
+`endif
   // ---- PCIe Gen3 (GTY quads 224-227: XDMA's select_quad)
   input  logic        pcie_refclk_p,
   input  logic        pcie_refclk_n,
@@ -121,13 +146,18 @@ module otpu_fpga_top_bcu_wg #(
   input  logic [PCIE_LANES-1:0] pcie_mgt_rxp,
   input  logic [PCIE_LANES-1:0] pcie_mgt_rxn,
   output logic [PCIE_LANES-1:0] pcie_mgt_txp,
+`ifndef OTPU_WG_HBM
   output logic [PCIE_LANES-1:0] pcie_mgt_txn,
+`else
+  output logic [PCIE_LANES-1:0] pcie_mgt_txn     // last port: the HBM build has no DDR4 pins
+`endif
   // ---- the four DDR4 DIMMs (C0 .. C3: the MIGs' pins, constraints/<board>_wg_pins.xdc).
   // OTPU_WG_ECC (Alveo U250: x4 ECC RDIMMs at 72 data bits): the board's two clock pairs, two
   // CKEs, four chip selects and two ODTs, one rank used (the MIG drives ck_t/c[0], cke[0],
   // cs_n[0], odt[0]; the top ties the rest: ck_t[1] 0 / ck_c[1] 1, cke[1] and odt[1] 0, cs_n[3:1]
   // high), 18 strobe pairs, 72 data bits, no DM pins (DataMask NONE), and par from the MIG.
   // Without it (BCU1525: single-rank UDIMMs) par is tied 0 and the other ranks' pins idle.
+`ifndef OTPU_WG_HBM
 `ifdef OTPU_WG_ECC
 `define OTPU_WG_DIMM(N) \
   output logic [16:0] ddr4_c``N``_adr, \
@@ -170,6 +200,7 @@ module otpu_fpga_top_bcu_wg #(
   `OTPU_WG_DIMM(2),
   `OTPU_WG_DIMM(3)
 `undef OTPU_WG_DIMM
+`endif
 );
   localparam int AXB = PCIE_LANES == 16 ? 512 : 256;   // XDMA's DMA width
 
@@ -182,8 +213,28 @@ module otpu_fpga_top_bcu_wg #(
   logic        acc_clk2x_u;                 // acc_clk2x before its buffers (the MMCM's output)
   logic        acc_ce = 1'b0;               // the accelerator's clocks' enable (core_clk)
   logic [9:0]  device_temp;
-  logic        temp_alarm, ot_alarm;
+  logic        temp_alarm, ot_alarm, ot_alarm_bd, hbm_trip;
   logic [3:0]  mig_rst = '1, sc_rstn, calib;
+`ifdef OTPU_WG_HBM
+  // the HBM subsystem's handshake and telemetry (bd_wg_u50.tcl), and the ports' global addresses
+  logic        hbm_done0, hbm_done1, hbm_cattrip0, hbm_cattrip1;
+  logic [6:0]  hbm_temp0, hbm_temp1;
+  // the HBM initializes itself (USER_APB_EN false): apb_complete_0/1 are its "calibrated" (both
+  // stacks, so all four ports), and the DRAM trips feed the governor's thermal alarm. They are in
+  // the 100 MHz APB domain: two flip-flops into core_clk.
+  (* ASYNC_REG = "TRUE" *) logic [1:0] hbm_done_s = '0, hbm_trip_s = '0;
+  always_ff @(posedge core_clk) begin
+    hbm_done_s <= {hbm_done_s[0], hbm_done0 && hbm_done1};
+    hbm_trip_s <= {hbm_trip_s[0], hbm_cattrip0 | hbm_cattrip1};
+  end
+  assign calib = {4{hbm_done_s[1]}};
+  assign hbm_trip = hbm_trip_s[1];
+  // J18: the board's CATTRIP strap, driven low (no catastrophic trip), as AMD's HBM example does
+  assign hbm_cattrip_output = 1'b0;
+`else
+  assign hbm_trip = 1'b0;
+`endif
+  assign ot_alarm = ot_alarm_bd | hbm_trip;
   // AXI4-Lite masters (core_clk)
   logic [31:0] gv_awaddr, gv_araddr, gv_wdata, gv_rdata;
   logic [3:0]  gv_wstrb;
@@ -210,6 +261,10 @@ module otpu_fpga_top_bcu_wg #(
   localparam int CL  = CAW + 7;             // a channel's byte address bits
   localparam int DL  = CL + $clog2(2 * S);  // a DIMM's (its 2 S channels'): a DMA window's
   localparam int MAW = DL >= 33 ? DL : 33;  // S_AXI_H / S_AXI_P (the MIGs' AXI side)
+`ifdef OTPU_WG_HBM
+  // the ports' global addresses: the pair's (and the host's remapped) 2 GiB window at d x 2 GiB
+  logic [3:0][MAW-1:0] sp_gawaddr, sp_garaddr, hg_gawaddr, hg_garaddr;
+`endif
   // DIMM d's slot (the DMA window whose channels it holds: DMAP's inverse)
   function automatic int slot_of(input int d);
     for (int i = 0; i < 4; i++) if (int'(DMAP[2 * i +: 2]) == d) return i;
@@ -236,6 +291,7 @@ module otpu_fpga_top_bcu_wg #(
   logic [3:0][63:0]  p_wstrb;
   logic [3:0][1:0]   p_bresp, p_rresp;
   // the host's DMA at aclk (M_AXI_H<d>: sc_h<d>'s, 512 bits) into the hmuxes
+`ifndef OTPU_WG_HBM
   logic [3:0]          ha_awvalid, ha_awready, ha_wvalid, ha_wready, ha_wlast, ha_bvalid, ha_bready;
   logic [3:0]          ha_arvalid, ha_arready, ha_rvalid, ha_rready, ha_rlast;
   logic [3:0][MAW-1:0] ha_awaddr, ha_araddr;
@@ -252,6 +308,7 @@ module otpu_fpga_top_bcu_wg #(
   logic [3:0][511:0]   sp_wdata, sp_rdata;
   logic [3:0][63:0]    sp_wstrb;
   logic [3:0][1:0]     sp_bresp, sp_rresp;
+`endif
 
   // the DIMM's byte of offset a in its window of 2^DL: virtual channel s = a[DL-1:CL], its byte
   // a[CL-1:0], through the bank-half window (otpu_mig_pair's dimm and bhw: its bits above 12, so a
@@ -267,6 +324,17 @@ module otpu_fpga_top_bcu_wg #(
     return MAW'(d);
   endfunction
 
+`ifdef OTPU_WG_HBM
+  // port d's global address: the pair's interleave (otpu_mig_pair: {a[CL-1:12], s, a[11:0]}) or
+  // the host's remap of its window offset, plus d x 2 GiB
+  for (genvar d = 0; d < 4; d++) begin : g_gaddr
+    assign sp_gawaddr[d] = MAW'(p_awaddr[d]) + (MAW'(d) << 31);
+    assign sp_garaddr[d] = MAW'(p_araddr[d]) + (MAW'(d) << 31);
+    assign hg_gawaddr[d] = remap(hg_awaddr[d]) + (MAW'(d) << 31);
+    assign hg_garaddr[d] = remap(hg_araddr[d]) + (MAW'(d) << 31);
+  end
+`endif
+
 `define BD_LITE(P, S) \
     .P``_awaddr(S``_awaddr), .P``_awvalid(S``_awvalid), .P``_awready(S``_awready), \
     .P``_wdata(S``_wdata), .P``_wstrb(S``_wstrb), .P``_wvalid(S``_wvalid), \
@@ -274,6 +342,7 @@ module otpu_fpga_top_bcu_wg #(
     .P``_bready(S``_bready), .P``_araddr(S``_araddr), .P``_arvalid(S``_arvalid), \
     .P``_arready(S``_arready), .P``_rdata(S``_rdata), .P``_rresp(S``_rresp), \
     .P``_rvalid(S``_rvalid), .P``_rready(S``_rready)
+`ifndef OTPU_WG_HBM
 `ifdef OTPU_WG_ECC
 // the RDIMM's MIG drives the first clock pair, CKE, chip select and ODT (one rank); the top ties
 // the board's second pair and the other ranks' pins (OTPU_WG_IDLE), and par comes from the MIG
@@ -286,7 +355,7 @@ module otpu_fpga_top_bcu_wg #(
     .ddr4_c``D``_odt(ddr4_c``D``_odt[0:0]), .ddr4_c``D``_reset_n(ddr4_c``D``_reset_n), \
     .ddr4_c``D``_dq(ddr4_c``D``_dq), \
     .ddr4_c``D``_dqs_t(ddr4_c``D``_dqs_t), .ddr4_c``D``_dqs_c(ddr4_c``D``_dqs_c), \
-    .ddr4_c``D``_par(ddr4_c``D``_par)
+    .ddr4_c``D``_par(ddr4_c``D``_par),
 `else
 // a single-rank UDIMM: one clock pair, CKE, chip select and ODT, 64 data bits, 8 strobes and DM
 `define BD_DDR(D) \
@@ -297,10 +366,17 @@ module otpu_fpga_top_bcu_wg #(
     .ddr4_c``D``_cke(ddr4_c``D``_cke), .ddr4_c``D``_cs_n(ddr4_c``D``_cs_n), \
     .ddr4_c``D``_odt(ddr4_c``D``_odt), .ddr4_c``D``_reset_n(ddr4_c``D``_reset_n), \
     .ddr4_c``D``_dm_n(ddr4_c``D``_dm_n), .ddr4_c``D``_dq(ddr4_c``D``_dq), \
-    .ddr4_c``D``_dqs_t(ddr4_c``D``_dqs_t), .ddr4_c``D``_dqs_c(ddr4_c``D``_dqs_c)
+    .ddr4_c``D``_dqs_t(ddr4_c``D``_dqs_t), .ddr4_c``D``_dqs_c(ddr4_c``D``_dqs_c),
+`endif
+`else
+// HBM: no DDR4 pins (the HBM's I/O is in the block design)
+`define BD_DDR(D)
 `endif
 // the pair's resets, its DMA (M_AXI_DMA), the host's window (S_AXI_H) and the accelerator's
-// (S_AXI_P), the same on both DIMMs
+// (S_AXI_P). The DDR4 build goes through its hmux (M_AXI_H<d> back at aclk); the HBM build takes
+// the pair's port and the host's window straight to the two slaves of sc_p<d>, both at their
+// global addresses (the pair-local offset plus d x 2 GiB).
+`ifndef OTPU_WG_HBM
 `define BD_AXI(D) \
     .mig_rst``D(mig_rst[D]), .sc_rstn``D(sc_rstn[D]), .calib``D(calib[D]), \
     .M_AXI_DMA``D``_awaddr(dm_awaddr[D]), .M_AXI_DMA``D``_awlen(dm_awlen[D]), \
@@ -352,13 +428,59 @@ module otpu_fpga_top_bcu_wg #(
     .S_AXI_P``D``_rid(sp_rid[D]), .S_AXI_P``D``_rdata(sp_rdata[D]), \
     .S_AXI_P``D``_rresp(sp_rresp[D]), .S_AXI_P``D``_rlast(sp_rlast[D]), \
     .S_AXI_P``D``_rvalid(sp_rvalid[D]), .S_AXI_P``D``_rready(sp_rready[D])
-`define BD_DIMM(D) `BD_DDR(D), `BD_AXI(D)
+`else
+`define BD_AXI(D) \
+    .sc_rstn``D(sc_rstn[D]), \
+    .M_AXI_DMA``D``_awaddr(dm_awaddr[D]), .M_AXI_DMA``D``_awlen(dm_awlen[D]), \
+    .M_AXI_DMA``D``_awvalid(dm_awvalid[D]), .M_AXI_DMA``D``_awready(dm_awready[D]), \
+    .M_AXI_DMA``D``_wdata(dm_wdata[D]), .M_AXI_DMA``D``_wstrb(dm_wstrb[D]), \
+    .M_AXI_DMA``D``_wlast(dm_wlast[D]), .M_AXI_DMA``D``_wvalid(dm_wvalid[D]), \
+    .M_AXI_DMA``D``_wready(dm_wready[D]), .M_AXI_DMA``D``_bresp(dm_bresp[D]), \
+    .M_AXI_DMA``D``_bvalid(dm_bvalid[D]), .M_AXI_DMA``D``_bready(dm_bready[D]), \
+    .M_AXI_DMA``D``_araddr(dm_araddr[D]), .M_AXI_DMA``D``_arlen(dm_arlen[D]), \
+    .M_AXI_DMA``D``_arvalid(dm_arvalid[D]), .M_AXI_DMA``D``_arready(dm_arready[D]), \
+    .M_AXI_DMA``D``_rdata(dm_rdata[D]), .M_AXI_DMA``D``_rresp(dm_rresp[D]), \
+    .M_AXI_DMA``D``_rlast(dm_rlast[D]), .M_AXI_DMA``D``_rvalid(dm_rvalid[D]), \
+    .M_AXI_DMA``D``_rready(dm_rready[D]), \
+    .S_AXI_H``D``_awaddr(hg_gawaddr[D]), .S_AXI_H``D``_awlen(hg_awlen[D]), \
+    .S_AXI_H``D``_awsize(3'($clog2(AXB / 8))), .S_AXI_H``D``_awburst(2'b01), \
+    .S_AXI_H``D``_awvalid(hg_awvalid[D]), .S_AXI_H``D``_awready(hg_awready[D]), \
+    .S_AXI_H``D``_wdata(hg_wdata[D]), .S_AXI_H``D``_wstrb(hg_wstrb[D]), \
+    .S_AXI_H``D``_wlast(hg_wlast[D]), .S_AXI_H``D``_wvalid(hg_wvalid[D]), \
+    .S_AXI_H``D``_wready(hg_wready[D]), .S_AXI_H``D``_bresp(hg_bresp[D]), \
+    .S_AXI_H``D``_bvalid(hg_bvalid[D]), .S_AXI_H``D``_bready(hg_bready[D]), \
+    .S_AXI_H``D``_araddr(hg_garaddr[D]), .S_AXI_H``D``_arlen(hg_arlen[D]), \
+    .S_AXI_H``D``_arsize(3'($clog2(AXB / 8))), .S_AXI_H``D``_arburst(2'b01), \
+    .S_AXI_H``D``_arvalid(hg_arvalid[D]), .S_AXI_H``D``_arready(hg_arready[D]), \
+    .S_AXI_H``D``_rdata(hg_rdata[D]), .S_AXI_H``D``_rresp(hg_rresp[D]), \
+    .S_AXI_H``D``_rlast(hg_rlast[D]), .S_AXI_H``D``_rvalid(hg_rvalid[D]), \
+    .S_AXI_H``D``_rready(hg_rready[D]), \
+    .S_AXI_P``D``_awid(p_awid[D]), .S_AXI_P``D``_awaddr(sp_gawaddr[D]), \
+    .S_AXI_P``D``_awlen(p_awlen[D]), .S_AXI_P``D``_awsize(3'd6), .S_AXI_P``D``_awburst(2'b01), \
+    .S_AXI_P``D``_awvalid(p_awvalid[D]), .S_AXI_P``D``_awready(p_awready[D]), \
+    .S_AXI_P``D``_wdata(p_wdata[D]), .S_AXI_P``D``_wstrb(p_wstrb[D]), \
+    .S_AXI_P``D``_wlast(p_wlast[D]), .S_AXI_P``D``_wvalid(p_wvalid[D]), \
+    .S_AXI_P``D``_wready(p_wready[D]), .S_AXI_P``D``_bid(p_bid[D]), \
+    .S_AXI_P``D``_bresp(p_bresp[D]), .S_AXI_P``D``_bvalid(p_bvalid[D]), \
+    .S_AXI_P``D``_bready(p_bready[D]), \
+    .S_AXI_P``D``_arid(p_arid[D]), .S_AXI_P``D``_araddr(sp_garaddr[D]), \
+    .S_AXI_P``D``_arlen(p_arlen[D]), .S_AXI_P``D``_arsize(3'd6), .S_AXI_P``D``_arburst(2'b01), \
+    .S_AXI_P``D``_arvalid(p_arvalid[D]), .S_AXI_P``D``_arready(p_arready[D]), \
+    .S_AXI_P``D``_rid(p_rid[D]), .S_AXI_P``D``_rdata(p_rdata[D]), \
+    .S_AXI_P``D``_rresp(p_rresp[D]), .S_AXI_P``D``_rlast(p_rlast[D]), \
+    .S_AXI_P``D``_rvalid(p_rvalid[D]), .S_AXI_P``D``_rready(p_rready[D])
+`endif
+`define BD_DIMM(D) `BD_DDR(D)`BD_AXI(D)
   otpu_bdw_wrapper u_bd (
     .pcie_refclk_clk_p(pcie_refclk_p), .pcie_refclk_clk_n(pcie_refclk_n),
     .pcie_perstn(pcie_perst_n),
     .pcie_mgt_rxp, .pcie_mgt_rxn, .pcie_mgt_txp, .pcie_mgt_txn,
     .pcie_link_up, .core_clk, .core_rstn, .acc_clk2x(acc_clk2x_u),
-    .aclk, .xdma_aclk, .xdma_aresetn, .device_temp, .temp_alarm, .ot_alarm,
+    .aclk, .xdma_aclk, .xdma_aresetn, .device_temp, .temp_alarm, .ot_alarm(ot_alarm_bd),
+`ifdef OTPU_WG_HBM
+    .cmc_clk_clk_p(cmc_clk_p), .cmc_clk_clk_n(cmc_clk_n),
+    .hbm_done0, .hbm_done1, .hbm_cattrip0, .hbm_cattrip1, .hbm_temp0, .hbm_temp1,
+`endif
 `ifdef OTPU_WG_X2
     .init_clk,
 `endif
@@ -408,6 +530,7 @@ module otpu_fpga_top_bcu_wg #(
     .s_rdata(bmc_rdata), .s_rresp(bmc_rresp), .s_rvalid(bmc_rvalid), .s_rready(bmc_rready),
     .tx(bmc_tx_o), .rx(bmc_rx_i), .reg_hot, .reg_age);
 
+`ifndef OTPU_WG_HBM
   // ---- DCI calibrated again after configuration. In the multifunction banks (65: C1's address
   // and command and one data byte, 70: C3's) DCI needs a DCIRESET (DRC DCIRST-1). The MIG adds its
   // own when it knows its banks need one, but generated without their pins these did not. One
@@ -435,6 +558,10 @@ module otpu_fpga_top_bcu_wg #(
     dci_s  <= {dci_s[0], &dci_lk};
     dci_ok <= !dci_rst && (dci_s[1] || dci_wt[$clog2(DCI_WAIT)]);
   end
+`else
+  // HBM: no DDR4 banks to calibrate (the HBM's own APB handshake is the `calib` above)
+  wire dci_ok = 1'b1;
+`endif
 
   // ---- the DIMMs: each MIG in reset while the governor has it off (or DCI is not yet calibrated);
   // live UP_CYC cycles after it turns on (its AXI path and bridges out of reset: the MIG's
@@ -447,7 +574,9 @@ module otpu_fpga_top_bcu_wg #(
     always_ff @(posedge core_clk) begin
       if (core_rst || !dimm_on[d] || !dci_ok) up_cnt[d] <= '0;
       else if (up_cnt[d] != ($clog2(UP_CYC) + 1)'(UP_CYC)) up_cnt[d] <= up_cnt[d] + 1'b1;
+`ifndef OTPU_WG_HBM
       mig_rst[d]   <= core_rst || !dimm_on[d] || !dci_ok;
+`endif
       dimm_live[d] <= !core_rst && dimm_on[d] && up_cnt[d] == ($clog2(UP_CYC) + 1)'(UP_CYC);
       dimm_up[d]   <= dimm_live[d] && cal_c2[d];
     end
@@ -649,8 +778,13 @@ module otpu_fpga_top_bcu_wg #(
   // their read selects in 4 (RCP) and the pairs' W order's head in 4 (WOC: B1r's g_rs rp and
   // u_pair's u_wo head through the W muxes into the host muxes' W rings, -0.39 ns at 300 MHz),
   // and the pairs' R through a register a bridge (PRS: B1r's hmux R rings into the pairs' FIFOs)
+`ifdef OTPU_WG_HBM
+  localparam int DDR_MTS = 0;            // no DDR3/DDR4: CAPS bit3 clear, DDR_MTS 0
+`else
+  localparam int DDR_MTS = 2400;
+`endif
   otpu_bcu_wg_sys #(.S(S), .NCH(8), .CB(128), .CAW(CAW), .CORE_KHZ(CORE_KHZ),
-                    .CORE_KHZ1(CORE_KHZ1), .DDR_MTS(2400), .WCP(S == 2 ? 4 : 0),
+                    .CORE_KHZ1(CORE_KHZ1), .DDR_MTS(DDR_MTS), .WCP(S == 2 ? 4 : 0),
                     .RCP(S == 2 ? 4 : 0), .WOC(S == 2 ? 4 : 1), .PRS(S == 2),
                     .RLY(RLY), .DMAP(DMAP), .BHW(BHW), .BHB(BHB), .NCARDS(NCARDS)) u_sys (
     .clk(acc_clk), .clk_f(acc_clk2x), .rst(acc_rst), .ctl_mrst(core_rst), .aclk,
@@ -672,6 +806,7 @@ module otpu_fpga_top_bcu_wg #(
     .m_arid(p_arid), .m_araddr(p_araddr), .m_arlen(p_arlen), .m_rvalid(p_rvalid),
     .m_rready(p_rready), .m_rid(p_rid), .m_rdata(p_rdata), .m_rresp(p_rresp), .m_rlast(p_rlast));
 
+`ifndef OTPU_WG_HBM
   // ---- each DIMM's port: its pair and the host's DMA at aclk (M_AXI_H<d>) onto S_AXI_P<d>, reset
   // with the DIMM's AXI path (sc_rstn: an aclk register); at S 2 the W and R rings' read selects in
   // 8 copies (RCP: C0's beside slice 0 in SLR0, s2syn's R ring select -0.229 ns at 300 MHz), and
@@ -704,7 +839,9 @@ module otpu_fpga_top_bcu_wg #(
       .m_rready(sp_rready[d]), .m_rid(sp_rid[d]), .m_rdata(sp_rdata[d]), .m_rresp(sp_rresp[d]),
       .m_rlast(sp_rlast[d]));
   end
+`endif
 
+`ifndef OTPU_WG_HBM
   // the DIMM pins the MIG does not drive. A single-rank UDIMM: par 0, the other ranks' chip
   // selects high, cke1 / odt1 low. An Alveo RDIMM (one rank on the board's 2-rank wiring): the
   // MIG drives the first clock pair, CKE, chip select and ODT and par; the top holds the second
@@ -728,6 +865,7 @@ module otpu_fpga_top_bcu_wg #(
   `OTPU_WG_IDLE(2)
   `OTPU_WG_IDLE(3)
 `undef OTPU_WG_IDLE
+`endif
 `ifndef OTPU_WG_NOBMC
   assign uart_tx = 1'b1;
 

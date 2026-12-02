@@ -29,6 +29,8 @@ if {![info exists WG_NCARDS]} { set WG_NCARDS 1 }
 if {![info exists WG_PART]} { set WG_PART xcvu9p-fsgd2104-2L-e }
 if {![info exists WG_CONS]} { set WG_CONS boards/bcu1525/constraints }
 if {![info exists WG_TOP]} { set WG_TOP otpu_fpga_top_bcu_wg }
+if {![info exists WG_BD]} { set WG_BD boards/bcu1525/vivado/bd_wg.tcl }
+if {![info exists WG_HBM]} { set WG_HBM 0 }
 set RLYW [expr {32 * $WG_S}]
 if {[string length $RLY] != $RLYW / 4} { error "create_project_wg.tcl: RLY $RLY: $RLYW bits at WG_S $WG_S" }
 set PART $WG_PART
@@ -65,7 +67,7 @@ if {$WG_NCARDS == 2} {
 }
 
 # ---- block design
-source $here/bd_wg.tcl
+source $root/$WG_BD
 if {$WG_NCARDS == 2} { source $root/boards/bcu1525/x2/aurora_ip.tcl }
 make_wrapper -files [get_files otpu_bdw.bd] -top
 add_files -norecurse [glob $out/otpu.gen/sources_1/bd/otpu_bdw/hdl/otpu_bdw_wrapper.v]
@@ -104,7 +106,11 @@ foreach f $late {
 }
 set_property STEPS.OPT_DESIGN.TCL.PRE $here/bcu1525_wg_check.tcl [get_runs impl_1]
 # place_design's: clk300_1's BUFG drives its two MMCMs (C1's MIG, the clock wizard) over the backbone
-set_property STEPS.PLACE_DESIGN.TCL.PRE $here/bcu1525_wg_place_pre.tcl [get_runs impl_1]
+# (the DDR4 boards; the U50's wg_params.tcl sets WG_PLACE_PRE empty: no clk300_1)
+if {![info exists WG_PLACE_PRE]} { set WG_PLACE_PRE $here/bcu1525_wg_place_pre.tcl }
+if {$WG_PLACE_PRE ne ""} {
+  set_property STEPS.PLACE_DESIGN.TCL.PRE $WG_PLACE_PRE [get_runs impl_1]
+}
 
 if {[info exists ::env(OTPU_FAST)] && $::env(OTPU_FAST) eq "1"} {
   set_property strategy {Vivado Synthesis Defaults} [get_runs synth_1]
@@ -116,4 +122,4 @@ if {[info exists ::env(OTPU_FAST)] && $::env(OTPU_FAST) eq "1"} {
 }
 set_property report_strategy {No Reports} [get_runs synth_1]
 set_property report_strategy {No Reports} [get_runs impl_1]
-puts "project created in $out (BCU1525 WG, Gen3 x$PCIE_LANES, 4 x DDR4-2400 MIG, core $CORE_MHZ MHz)"
+puts "project created in $out (WG, Gen3 x$PCIE_LANES, [expr {$WG_HBM ? "8 GB HBM2" : "4 x DDR4-2400 MIG"}], core $CORE_MHZ MHz)"
