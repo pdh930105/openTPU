@@ -29,6 +29,10 @@
 module otpu_hbm_model #(
   parameter int BEATS = 1 << 16,
   parameter logic [4:0] PC = 5'd0,
+  parameter int DB = 256,                  // the port's data bits (256 or 512)
+  parameter bit ROT = 1'b0,                // the bridge's 4-pseudo-channel interleave (otpu_hbm_ac):
+                                           // the logical channel byte o at
+                                           // {o[29], o[12], o[28:13], o[11:0]} of the 1 GiB
   parameter int ARQ = 64,
   parameter int AWQ = 32,
   parameter bit PHYS = 1'b0
@@ -43,8 +47,8 @@ module otpu_hbm_model #(
   input  logic [3:0]   awlen,
   input  logic         wvalid,
   output logic         wready,
-  input  logic [255:0] wdata,
-  input  logic [31:0]  wstrb,
+  input  logic [DB-1:0] wdata,
+  input  logic [DB/8-1:0] wstrb,
   input  logic         wlast,
   output logic         bvalid,
   input  logic         bready,
@@ -58,16 +62,19 @@ module otpu_hbm_model #(
   output logic         rvalid,
   input  logic         rready,
   output logic [5:0]   rid,
-  output logic [255:0] rdata,
+  output logic [DB-1:0] rdata,
   output logic [1:0]   rresp,
   output logic         rlast,
   output longint       wap,
   output int           nerr
 );
-  typedef struct { int b; int n; logic [5:0] id; longint ts, tr; bit got; logic [15:0][255:0] d; } rd_t;
+  typedef struct { int b; int n; logic [5:0] id; longint ts, tr; bit got; logic [15:0][DB-1:0] d; } rd_t;
   typedef struct { int b; int n; logic [5:0] id; } aw_t;
-  typedef struct { int b; int n; logic [5:0] id; longint ta, tb; bit done; logic [15:0][255:0] d; logic [15:0][31:0] s; } wr_t;
-  logic [255:0] mem [BEATS];
+  typedef struct { int b; int n; logic [5:0] id; longint ta, tb; bit done; logic [15:0][DB-1:0] d; logic [15:0][DB/8-1:0] s; } wr_t;
+  logic [DB-1:0] mem [BEATS];
+  localparam int NW = DB / 8;               // bytes a beat
+  localparam int BW = $clog2(NW);           // its address bits
+  localparam int WW = NW / 4;               // 32-bit words a beat (the PHYS image)
   rd_t    rq [$];
   aw_t    awq [$];
   wr_t    wq [$];
@@ -80,8 +87,8 @@ module otpu_hbm_model #(
   logic   p_arv = 1'b0, p_awv = 1'b0, p_wv = 1'b0, p_arr = 1'b0, p_awr = 1'b0, p_wr = 1'b0;
   logic [33:0] p_ara, p_awa;
   logic [3:0]  p_arl, p_awl;
-  logic [255:0] p_wd;
-  logic [31:0] p_ws;
+  logic [DB-1:0] p_wd;
+  logic [DB/8-1:0] p_ws;
   logic        p_wl;
   initial begin
     void'($value$plusargs("hbm_lat=%d", lat));
@@ -95,7 +102,7 @@ module otpu_hbm_model #(
     if (PHYS) begin
       string dir;
       int fd, nread;
-      logic [31:0] w [BEATS * 8];
+      logic [31:0] w [BEATS * WW];
       if (!$value$plusargs("dir=%s", dir)) $fatal(1, "otpu_hbm_model: PHYS 1 needs +dir=");
       for (int i = 0; i < BEATS * 8; i++) w[i] = '0;
       fd = $fopen($sformatf("%s/ch%0d.bin", dir, PC), "rb");
@@ -104,7 +111,7 @@ module otpu_hbm_model #(
         $fclose(fd);
       end
       for (int i = 0; i < BEATS; i++)
-        for (int k = 0; k < 8; k++) mem[i][32 * k +: 32] = w[8 * i + k];
+        for (int k = 0; k < WW; k++) mem[i][32 * k +: 32] = w[WW * i + k];
     end
     nerr = 0; wap = 0;
     arready = 1'b0; awready = 1'b0; wready = 1'b0; rvalid = 1'b0; bvalid = 1'b0;
@@ -115,16 +122,23 @@ module otpu_hbm_model #(
     return n > 0 ? int'($urandom % (n + 1)) : 0;
   endfunction
   // a burst's first beat in the memory, after the address checks
+  // the logical channel byte of a port address (the bridge's ROT interleave undone)
+  function automatic logic [29:0] rmap(input logic [33:0] a);
+    logic [29:0] g;
+    g = a[29:0];
+    return ROT ? {g[29], g[27:12], g[28], g[11:0]} : {1'b0, g[28:0]};
+  endfunction
   function automatic int chk(input string ch, input logic [33:0] a, input logic [3:0] l);
     longint off;
-    off = longint'(a[28:0]);
-    if (a[33:29] != PC || a[4:0] != 5'd0 || off + 32 * (longint'(l) + 1) > longint'(BEATS) * 32 ||
-        (off % 4096) + 32 * (longint'(l) + 1) > 4096) begin
+    off = longint'(rmap(a));
+    if ((ROT ? a[33:30] != 4'd0 : a[33:29] != PC) || (off & (NW - 1)) != 0 ||
+        off + NW * (longint'(l) + 1) > longint'(BEATS) * NW ||
+        (off % 4096) + NW * (longint'(l) + 1) > 4096) begin
       if (nerr < 10) $display("ERROR hbm %0d: %s address %h len %0d", PC, ch, a, l);
       nerr++;
       return 0;
     end
-    return int'(off / 32);
+    return int'(off / NW);
   endfunction
 
   always @(posedge clk) begin
@@ -213,7 +227,7 @@ module otpu_hbm_model #(
       foreach (wq[i])
         if (!wq[i].done && wq[i].ta <= cyc) begin
           for (int k = 0; k < wq[i].n; k++)
-            for (int j = 0; j < 32; j++)
+            for (int j = 0; j < NW; j++)
               if (wq[i].s[k][j]) mem[wq[i].b + k][8 * j +: 8] = wq[i].d[k][8 * j +: 8];
           wq[i].done = 1'b1;
           wap += longint'(wq[i].n);
@@ -241,7 +255,7 @@ module otpu_hbm_model #(
         $display("hbm %0d: %0d write bursts not landed at the dump", PC, awq.size() + wq.size());
       fd = $fopen($sformatf("%s/ch%0d_out.bin", dir, PC), "wb");
       for (int i = 0; i < BEATS; i++)
-        for (int k = 0; k < 8; k++) $fwrite(fd, "%u", mem[i][32 * k +: 32]);
+        for (int k = 0; k < WW; k++) $fwrite(fd, "%u", mem[i][32 * k +: 32]);
       $fclose(fd);
     end
   end

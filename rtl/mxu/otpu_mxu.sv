@@ -121,7 +121,8 @@ module otpu_mxu
   parameter int WG    = 1,       // weight rows a group: 1, or MCOLS = 8 (port W's P = WG x D bytes)
   parameter int AB    = 32,      // port A's read bytes: 32 (a line), at WG > 1 128 (a channel beat)
   parameter bit XPOST = 1'b0,    // WG > 1: port W's beats posted into the chunk FIFO (see the top)
-  parameter int QB    = 0,       // XPOST: 2^QB writes a beat (0, or the bridges' aclk quarters: 2)
+  parameter int QB    = 0,       // XPOST: 2^QB writes a beat (0, or the bridges' aclk beats: 2
+                                 //   for a 256-bit one, 1 for a 512-bit one)
   parameter bit CHASH = 1'b0,    // the channels' hash (otpu_native_dram; unused here: every chunk
                                  //   is a group's, its lanes in the hash's order)
   parameter bit TQ    = 1'b0,    // reads not granted (TMEM replays them), writes through a queue,
@@ -279,8 +280,8 @@ module otpu_mxu
   initial if (IMPL != 2) $fatal(1, "otpu_mxu: IMPL 2 (systolic) is the only dot product");
   initial if (WG != 1 && (WG != MCOLS || WG != 8))
     $fatal(1, "otpu_mxu: WG 1, or WG = MCOLS = 8 (WG %0d, MCOLS %0d)", WG, MCOLS);
-  initial if (XPOST && (WG == 1 || (QB != 0 && QB != 2)))
-    $fatal(1, "otpu_mxu: XPOST needs WG > 1, and QB 0 or 2 (QB %0d)", QB);
+  initial if (XPOST && (WG == 1 || QB > 2))
+    $fatal(1, "otpu_mxu: XPOST needs WG > 1, and QB 0, 1 or 2 (QB %0d)", QB);
   initial if (AB != ((WG > 1) ? 128 : 32))
     $fatal(1, "otpu_mxu: port A reads AB = 32 bytes at WG 1, 128 above (AB %0d)", AB);
   initial if (D % 16 != 0 || (D / 8) % CLS != 0 || CPG > 2)
@@ -1272,11 +1273,12 @@ module otpu_mxu
     // (f_tail) once each lane has a beat in its RAMs past lk, the lane's beats of the complete
     // entries (lw: p_cnt, the beats the lane's channel wrote; g_u: the beats it copied in).
     // g_a (option A, block RAM): the lane's RAMs one a quarter of the beat (QW bits), quarter q's
-    // written by p_q's bit q (QB 0: all four by p_we, the remainder RAM by p_we with p_q its field
-    // enables). A quarter's RAM holds its low QW - RB bits (252: 3.5 block RAMs of 512 x 72), and
+    // written by p_q's bit q / QPL (2^QB quarters a beat: QB 0 all four by p_we, QB 1 two adjacent,
+    // QB 2 one; the remainder RAM by p_we with rbe its field enables). A quarter's RAM holds its low QW - RB bits (252: 3.5 block RAMs of 512 x 72), and
     // the lane's remainder RAM (one RAMB18, 512 x 36 in four 9-bit fields) each quarter's top RB
     // in field g, its own field write; read at group 0's address (14.5 RAMB36 a lane for 16).
-    localparam int QW = D * 2;
+    localparam int QW = D * 2;                        // a quarter RAM's bits
+    localparam int QPL = 4 >> QB;                     // the quarters a posted beat (QB 0: all 4)
     localparam int RB = 4;
     (* keep *) logic [MCOLS-1:1][FG-1:0][PW-1:0] rdl;
     logic [MCOLS-1:0][D*8-1:0] wl;                    // the lanes' read registers
@@ -1337,12 +1339,8 @@ module otpu_mxu
         logic [3:0][NW-1:0] swa, sra;
         logic [3:0][QW-1:0] swd;
         for (genvar q = 0; q < 4; q++) begin : g_s
-          if (QB == 0) begin : g_b
-            assign swd[q] = p_d[c][QW*q +: QW];
-          end else begin : g_q
-            assign swd[q] = p_d[c][QW-1:0];
-          end
-          assign swe[q] = (QB == 0) ? p_we[c] : p_q[c][0][(QB > 0) ? q : 0];
+          assign swd[q] = p_d[c][QW*(q % QPL) +: QW];
+          assign swe[q] = (QB == 0) ? p_we[c] : p_q[c][0][q / QPL];
           assign swa[q] = p_slot[c][q][NW-1:0];
           assign sra[q] = cs[c][q][NW-1:0];
         end
@@ -1451,17 +1449,13 @@ module otpu_mxu
         logic [FG*9-1:0]   rwd, rrd;
         for (genvar g = 0; g < FG; g++) begin : g_fd
           logic [QW-1:0] wd;
-          if (QB == 0) begin : g_b
-            assign wd = p_d[c][QW*g +: QW];
-          end else begin : g_q
-            assign wd = p_d[c][QW-1:0];
-          end
-          assign rbe[g] = QB == 0 || p_q[c][1][(QB > 0) ? g : 0];
+          assign wd = p_d[c][QW*(g % QPL) +: QW];
+          assign rbe[g] = (QB == 0) || p_q[c][1][g / QPL];
           assign rwd[9*g +: 9] = 9'(wd[QW-1 -: RB]);
           assign wl[c][QW*g + QW - RB +: RB] = rrd[9*g +: RB];
           (* keep_hierarchy = "yes" *)
           otpu_ram_1r1w_2c #(.W(QW - RB), .N(DEPTH), .STYLE("block")) u_fd (
-            .wclk(p_clk), .we((QB == 0) ? p_we[c] : p_q[c][0][(QB > 0) ? g : 0]),
+            .wclk(p_clk), .we((QB == 0) ? p_we[c] : p_q[c][0][g / QPL]),
             .wa(p_slot[c][g]), .wd(wd[QW-RB-1:0]),
             .rclk(clk), .re(1'b1), .ra((c == 0) ? f_rdl[g] : rdl[(c == 0) ? 1 : c][g]),
             .rd(wl[c][QW*g +: QW - RB]));

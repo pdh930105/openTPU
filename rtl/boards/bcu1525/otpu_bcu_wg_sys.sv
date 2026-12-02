@@ -80,7 +80,11 @@ module otpu_bcu_wg_sys #(
   parameter int PRD      = 32,            // the pairs' R FIFOs, 512-bit beats (otpu_mig_pair RD)
   parameter int BHW      = 0,             // the pairs' bank-half window (otpu_mig_pair: a channel's
   //                                         first 2^BHW bytes; 0: none; CAPS2's the slice's)
-  parameter int BHB      = 16             // and the MIG map's bank-high bit
+  parameter int BHB      = 16,            // and the MIG map's bank-high bit
+  parameter int ABW      = 256,           // the bridges' AXI data bits (256; the U50's HBM 512)
+  parameter int NAT_XQB  = 2              // otpu_board NAT_XQB, 2^NAT_XQB writes a beat (the
+                                          //   posted path: 2 the DDR4 card's quarter, 1 the U50's
+                                          //   half)
 ) (
   // Two link ports on the core clock (otpu_link in the FPGA top). All outputs are tied
   // off at NC 1. x2_rst resets the link and the hub's link side independently of RUN.
@@ -126,6 +130,7 @@ module otpu_bcu_wg_sys #(
   output logic                    s_ctl_rvalid,
   input  logic                    s_ctl_rready,
   // the DIMMs' ports (otpu_mig_pair m_*: AXI4 512-bit, aclk; AxSIZE 64 bytes, INCR: the top's)
+`ifndef OTPU_WG_HBM
   output logic [NCH/2-1:0]        m_awvalid,
   input  logic [NCH/2-1:0]        m_awready,
   output logic [NCH/2-1:0][3:0]   m_awid,
@@ -151,12 +156,46 @@ module otpu_bcu_wg_sys #(
   input  logic [NCH/2-1:0][511:0] m_rdata,
   input  logic [NCH/2-1:0][1:0]   m_rresp,
   input  logic [NCH/2-1:0]        m_rlast
+`else
+  // the HBM channels' ports (otpu_hbm_ch m_*: 8, AXI3 ABW bits, aclk, no IDs; AxSIZE ABW/8 bytes,
+  // INCR). The address is the channel's global one: byte o of channel j at
+  // {j, o[29], o[12], o[28:13], o[11:0]} of the card's 8 GiB (the bridges' ROT map), so a port
+  // reaches its four pseudo-channels and nothing else
+  output logic [NCH*S-1:0]          m_awvalid,
+  input  logic [NCH*S-1:0]          m_awready,
+  output logic [NCH*S-1:0][32:0]    m_awaddr,
+  output logic [NCH*S-1:0][3:0]     m_awlen,
+  output logic [NCH*S-1:0]          m_wvalid,
+  input  logic [NCH*S-1:0]          m_wready,
+  output logic [NCH*S-1:0][ABW-1:0] m_wdata,
+  output logic [NCH*S-1:0][ABW/8-1:0] m_wstrb,
+  output logic [NCH*S-1:0]          m_wlast,
+  input  logic [NCH*S-1:0]          m_bvalid,
+  output logic [NCH*S-1:0]          m_bready,
+  input  logic [NCH*S-1:0][1:0]     m_bresp,
+  output logic [NCH*S-1:0]          m_arvalid,
+  input  logic [NCH*S-1:0]          m_arready,
+  output logic [NCH*S-1:0][32:0]    m_araddr,
+  output logic [NCH*S-1:0][3:0]     m_arlen,
+  input  logic [NCH*S-1:0]          m_rvalid,
+  output logic [NCH*S-1:0]          m_rready,
+  input  logic [NCH*S-1:0][ABW-1:0] m_rdata,
+  input  logic [NCH*S-1:0][1:0]     m_rresp,
+  input  logic [NCH*S-1:0]          m_rlast
+`endif
 );
   localparam int ND = NCH / 2;            // DIMMs (S NCH channels, NC a DIMM)
   localparam int NC = 2 * S;              // channels a DIMM
   localparam int NT = S * NCH;            // the board's channels
   localparam int XSW = `OTPU_XSW;
   localparam int CL  = CAW + $clog2(CB);  // a channel's byte address bits (a DIMM's CL + log2 NC)
+`ifdef OTPU_WG_HBM
+  localparam int OAW = 33;                // a channel's global address (the bridges' ROT map)
+  localparam bit ROT = 1'b1;
+`else
+  localparam int OAW = 34;                // (the bridge's own port, PC 0: 2^34 bytes)
+  localparam bit ROT = 1'b0;
+`endif
   // DIMM slot i's DIMM (DMAP), and the DIMM of board channel g
   function automatic int slot_dimm(input int i);
     return int'(DMAP[2 * i +: 2]);
@@ -177,6 +216,18 @@ module otpu_bcu_wg_sys #(
               (S == 2 && NCH != 8) || !dmap_ok())
     $fatal(1, "otpu_bcu_wg_sys: S %0d, %0d channels of %0d bytes a slice (two 128-byte channels a DIMM; S 2: 8, four a DIMM), %0d-bit beat addresses (22 .. 26), DMAP %h (a permutation of the %0d DIMMs)",
            S, NCH, CB, CAW, DMAP, ND);
+  initial if (ABW != 256 && ABW != 512)
+    $fatal(1, "otpu_bcu_wg_sys: ABW %0d (the bridges' AXI data bits: 256 or 512)", ABW);
+  initial if (NAT_XQB != 1 && NAT_XQB != 2)
+    $fatal(1, "otpu_bcu_wg_sys: NAT_XQB %0d (the posted path's beats: 2 -> 4 writes, 1 -> 2)",
+           NAT_XQB);
+  initial if ((ABW / 8) * (1 << NAT_XQB) != CB)
+    $fatal(1, "otpu_bcu_wg_sys: ABW %0d with NAT_XQB %0d: the posted beats, not a %0d-byte native beat",
+           ABW, NAT_XQB, CB);
+`ifdef OTPU_WG_HBM
+  initial if (ABW != 512 || CAW + $clog2(CB) != 30 || ROT != 1'b1 || S != 1)
+    $fatal(1, "otpu_bcu_wg_sys: the HBM ports need S 1, ABW 512 and a channel of 2^30 bytes");
+`endif
 `ifdef OTPU_BOARD_UNSET
   initial $fatal(1, "otpu_bcu_wg_sys: no OTPU_BOARD (otpu_board's parameters)");
 `endif
@@ -192,8 +243,8 @@ module otpu_bcu_wg_sys #(
   logic [NT-1:0][XSW-1:0]   n_cslot;
   logic [NT-1:0][4:0][XSW-1:0] p_slot;
   logic [NT-1:0]            p_we;
-  logic [NT-1:0][1:0][CB/32-1:0] p_q;
-  logic [NT-1:0][255:0]     p_d;
+  logic [NT-1:0][1:0][CB/(ABW/8)-1:0] p_q;
+  logic [NT-1:0][ABW-1:0]   p_d;
   logic [NT-1:0][XSW+1:0]   p_cntg;
   logic [NT-1:0]            ch_calib;
   for (genvar j = 0; j < NT; j++) begin : g_cal
@@ -202,7 +253,7 @@ module otpu_bcu_wg_sys #(
 
   otpu_board #(.NC(NCARDS), .S(S), .NCH(NCH), .CB(CB), .CORE_KHZ(CORE_KHZ), .CORE_KHZ1(CORE_KHZ1),
                .DDR_MTS(DDR_MTS),
-               .HAS_I2C(1'b0), .HOSTCAL(1'b0), .HAS_BMC(1'b1), .NAT_XQB(2),
+               .HAS_I2C(1'b0), .HOSTCAL(1'b0), .HAS_BMC(1'b1), .NAT_XQB(NAT_XQB),
                .BHW(BHW != 0 ? BHW + $clog2(NCH) : 0),
                .DRAM_LOG2(CAW + $clog2(NCH * CB)), .CH_LOG2(CL) `OTPU_BOARD) u_board (
     .clk, .clk_f, .rst, .ctl_mrst, .calib(ch_calib), .ded('0), .temp, .led, .i2c_lo(),
@@ -235,17 +286,17 @@ module otpu_bcu_wg_sys #(
   // fan-outs in copies (otpu_hbm_ch CPY)
   logic [NT-1:0]          q_awvalid, q_awready, q_wvalid, q_wready, q_wlast, q_bvalid, q_bready;
   logic [NT-1:0]          q_arvalid, q_arready, q_rvalid, q_rready, q_rlast;
-  logic [NT-1:0][33:0]    q_awaddr, q_araddr;
+  logic [NT-1:0][OAW-1:0] q_awaddr, q_araddr;
   logic [NT-1:0][3:0]     q_awlen, q_arlen;
-  logic [NT-1:0][255:0]   q_wdata, q_rdata;
-  logic [NT-1:0][31:0]    q_wstrb;
+  logic [NT-1:0][ABW-1:0] q_wdata, q_rdata;
+  logic [NT-1:0][ABW/8-1:0] q_wstrb;
   logic [NT-1:0][1:0]     q_bresp, q_rresp;
   logic [NT-1:0]          b_awvalid, b_awready, b_wvalid, b_wready, b_wlast, b_bvalid, b_bready;
   logic [NT-1:0]          b_arvalid, b_arready, b_rvalid, b_rready, b_rlast;
-  logic [NT-1:0][33:0]    b_awaddr, b_araddr;
+  logic [NT-1:0][OAW-1:0] b_awaddr, b_araddr;
   logic [NT-1:0][3:0]     b_awlen, b_arlen;
-  logic [NT-1:0][255:0]   b_wdata, b_rdata;
-  logic [NT-1:0][31:0]    b_wstrb;
+  logic [NT-1:0][ABW-1:0] b_wdata, b_rdata;
+  logic [NT-1:0][ABW/8-1:0] b_wstrb;
   logic [NT-1:0][1:0]     b_bresp, b_rresp;
   for (genvar j = 0; j < NT; j++) begin : g_ch
     (* keep = "true", shreg_extract = "no" *) logic wrs_b = 1'b1, wrs_s = 1'b1;
@@ -255,7 +306,8 @@ module otpu_bcu_wg_sys #(
     end
     localparam int N = int'(RLY[4 * j +: 4]);
     (* keep_hierarchy = "yes" *)
-    otpu_hbm_ch #(.CB(CB), .CAW(CAW), .PC(5'd0), .OAW(34), .ARD(ARD), .WDD(32), .WPOST(`OTPU_WPOST),
+    otpu_hbm_ch #(.CB(CB), .ABW(ABW), .CAW(CAW), .PC(5'd0), .ROT(ROT), .J(3'(j)), .OAW(OAW),
+                  .ARD(ARD), .WDD(32), .WPOST(`OTPU_WPOST),
                   .N(N), .WH(N != 0), .AWD(32), .PST(1), .XSW(XSW), .RHB(`OTPU_RHB),
                   .WHB(`OTPU_WHB), .BHW(BHW), .CPY(S == 2)) u_br (.clk, .rst,
       .n_cvalid(n_cvalid[j]), .n_cready(n_cready[j]), .n_cwe(n_cwe[j]), .n_caddr(n_caddr[j]),
@@ -272,7 +324,8 @@ module otpu_bcu_wg_sys #(
       .m_rvalid(q_rvalid[j]), .m_rready(q_rready[j]), .m_rdata(q_rdata[j]), .m_rresp(q_rresp[j]),
       .m_rlast(q_rlast[j]), .ev(), .ev_n());
     if (NRS > 0) begin : g_rs
-      otpu_axi3_rs #(.N(NRS), .RBP(1'b1), .WCP(WCP), .RCP(RCP)) u_rs (.clk(aclk), .rst(wrs_s),
+      otpu_axi3_rs #(.N(NRS), .RBP(1'b1), .WCP(WCP), .RCP(RCP), .DW(ABW), .AAW(OAW)) u_rs
+        (.clk(aclk), .rst(wrs_s),
         .s_awvalid(q_awvalid[j]), .s_awready(q_awready[j]), .s_awid(6'd0), .s_awaddr(q_awaddr[j]),
         .s_awlen(q_awlen[j]), .s_wvalid(q_wvalid[j]), .s_wready(q_wready[j]), .s_wdata(q_wdata[j]),
         .s_wstrb(q_wstrb[j]), .s_wlast(q_wlast[j]), .s_bvalid(q_bvalid[j]), .s_bready(q_bready[j]),
@@ -302,6 +355,7 @@ module otpu_bcu_wg_sys #(
 
   // ---- the DIMMs' pairs (at S 2 of four channels): slot i's channels NC i .. NC i + NC - 1 on
   // DIMM d = DMAP[2 i +: 2] (S 1: channels 2d and 2d + 1)
+`ifndef OTPU_WG_HBM
   for (genvar i = 0; i < ND; i++) begin : g_dimm
     localparam int d = slot_dimm(i);
     logic [NC-1:0] bv;
@@ -332,4 +386,20 @@ module otpu_bcu_wg_sys #(
     assign b_bvalid[NC*i +: NC] = bv;
     assign b_bresp[NC*i +: NC] = {NC{br}};
   end
+`else
+  // ---- the HBM channels: each bridge's port straight to its channel's slave (the top's S_AXI_P<j>
+  // and sc_p<d>); the global address is the bridge's own
+  for (genvar j = 0; j < NT; j++) begin : g_chan
+    assign m_awvalid[j] = b_awvalid[j]; assign b_awready[j] = m_awready[j];
+    assign m_awaddr[j] = b_awaddr[j]; assign m_awlen[j] = b_awlen[j];
+    assign m_wvalid[j] = b_wvalid[j]; assign b_wready[j] = m_wready[j];
+    assign m_wdata[j] = b_wdata[j]; assign m_wstrb[j] = b_wstrb[j]; assign m_wlast[j] = b_wlast[j];
+    assign b_bvalid[j] = m_bvalid[j]; assign m_bready[j] = b_bready[j];
+    assign b_bresp[j] = m_bresp[j];
+    assign m_arvalid[j] = b_arvalid[j]; assign b_arready[j] = m_arready[j];
+    assign m_araddr[j] = b_araddr[j]; assign m_arlen[j] = b_arlen[j];
+    assign b_rvalid[j] = m_rvalid[j]; assign m_rready[j] = b_rready[j];
+    assign b_rdata[j] = m_rdata[j]; assign b_rresp[j] = m_rresp[j]; assign b_rlast[j] = m_rlast[j];
+  end
+`endif
 endmodule

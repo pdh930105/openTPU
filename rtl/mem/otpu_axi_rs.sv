@@ -122,19 +122,21 @@ module otpu_axi3_rs #(
   parameter int N = 1,
   parameter bit RBP = 1'b0,
   parameter int WCP = 0,                   // the W rings' entry enables in copies (otpu_rs WCP)
-  parameter int RCP = 0                    // and their read selects (otpu_rs RCP)
+  parameter int RCP = 0,                   // and their read selects (otpu_rs RCP)
+  parameter int DW = 256,                  // the data bits (256; the U50's HBM channels 512)
+  parameter int AAW = 34                   // the address bits (34; the U50's HBM channels 33)
 ) (
   input  logic         clk,
   input  logic         rst,
   input  logic         s_awvalid,
   output logic         s_awready,
   input  logic [5:0]   s_awid,
-  input  logic [33:0]  s_awaddr,
+  input  logic [AAW-1:0] s_awaddr,
   input  logic [3:0]   s_awlen,
   input  logic         s_wvalid,
   output logic         s_wready,
-  input  logic [255:0] s_wdata,
-  input  logic [31:0]  s_wstrb,
+  input  logic [DW-1:0] s_wdata,
+  input  logic [DW/8-1:0] s_wstrb,
   input  logic         s_wlast,
   output logic         s_bvalid,
   input  logic         s_bready,
@@ -143,23 +145,23 @@ module otpu_axi3_rs #(
   input  logic         s_arvalid,
   output logic         s_arready,
   input  logic [5:0]   s_arid,
-  input  logic [33:0]  s_araddr,
+  input  logic [AAW-1:0] s_araddr,
   input  logic [3:0]   s_arlen,
   output logic         s_rvalid,
   input  logic         s_rready,
   output logic [5:0]   s_rid,
-  output logic [255:0] s_rdata,
+  output logic [DW-1:0] s_rdata,
   output logic [1:0]   s_rresp,
   output logic         s_rlast,
   output logic         m_awvalid,
   input  logic         m_awready,
   output logic [5:0]   m_awid,
-  output logic [33:0]  m_awaddr,
+  output logic [AAW-1:0] m_awaddr,
   output logic [3:0]   m_awlen,
   output logic         m_wvalid,
   input  logic         m_wready,
-  output logic [255:0] m_wdata,
-  output logic [31:0]  m_wstrb,
+  output logic [DW-1:0] m_wdata,
+  output logic [DW/8-1:0] m_wstrb,
   output logic         m_wlast,
   input  logic         m_bvalid,
   output logic         m_bready,
@@ -168,16 +170,19 @@ module otpu_axi3_rs #(
   output logic         m_arvalid,
   input  logic         m_arready,
   output logic [5:0]   m_arid,
-  output logic [33:0]  m_araddr,
+  output logic [AAW-1:0] m_araddr,
   output logic [3:0]   m_arlen,
   input  logic         m_rvalid,
   output logic         m_rready,
   input  logic [5:0]   m_rid,
-  input  logic [255:0] m_rdata,
+  input  logic [DW-1:0] m_rdata,
   input  logic [1:0]   m_rresp,
   input  logic         m_rlast
 );
-  localparam int AW = 44, WW = 289, BW = 8, RW = 265;
+  localparam int AW = 6 + AAW + 4;         // an address beat: ID, address, length
+  localparam int WW = DW + DW / 8 + 1;     // a W beat: data, strobes, last
+  localparam int BW = 8;                   // a B beat: ID, response
+  localparam int RW = 6 + DW + 3;          // an R beat: ID, data, response, last
   logic [N:0] awv, awr, wv, wr, bv, br, arv, arr, rv, rr;
   logic [N:0][AW-1:0] awd, ard;
   logic [N:0][WW-1:0] wd;

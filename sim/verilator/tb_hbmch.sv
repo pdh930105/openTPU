@@ -62,11 +62,15 @@ module tb_hbmch #(
   parameter int XSW = 9,
   parameter bit RHB = 1'b0,
   parameter bit WHB = 1'b0,
-  parameter bit CPY = 1'b0                     // the bridge's aclk fan-outs in copies (otpu_hbm_ch CPY)
+  parameter bit CPY = 1'b0,                    // the bridge's aclk fan-outs in copies (otpu_hbm_ch CPY)
+  parameter int ABW = 256,                     // the AXI port's data bits (otpu_hbm_ch ABW)
+  parameter bit ROT = 1'b0                     // its HBM 4-pseudo-channel interleave
 );
   initial if (WHB && !WPOST) $fatal(1, "tb_hbmch: WHB needs WPOST");
-  localparam int CAW = 34 - 5 - $clog2(CB);
-  localparam int K = CB / 32;
+  localparam int CAW = ROT ? 23 : 34 - 5 - $clog2(CB);
+  localparam int K = CB / (ABW / 8);
+  localparam int QPL = ABW / 256;              // 256-bit quarters a posted beat
+  localparam logic [4:0] PC = ROT ? 5'd0 : 5'd3;
   int cp = 3750, ap = 1111;
   logic clk = 1'b0, aclk = 1'b0;
   initial begin
@@ -115,7 +119,7 @@ module tb_hbmch #(
   logic [4:0][XSW-1:0] pslot;                   // (otpu_hbm_ch's copies)
   logic pwe;
   logic [1:0][K-1:0] pq;
-  logic [255:0] pd;
+  logic [ABW-1:0] pd;
   logic [XSW+1:0] pcntg;
   logic [CB*8-1:0] nwd, nrd;
   logic [CB-1:0] nwm;
@@ -124,24 +128,24 @@ module tb_hbmch #(
   logic awv, awr, wv, wr, wl, bv, br, arv, arr, rv, rr, rl;
   logic [33:0] awa, ara;
   logic [3:0] awl, arl;
-  logic [255:0] wd, rd;
-  logic [31:0] ws;
+  logic [ABW-1:0] wd, rd;
+  logic [ABW/8-1:0] ws;
   logic [1:0] bre, rre;
   logic [3:0] ev;
-  logic [$clog2(16 / K):0] ev_n;
+  logic [$clog2(512 / CB):0] ev_n;
   longint wap, wap_q = 0, wap_all = 0;      // the model's landed beats, and summed over its resets
   int     merr;
   logic   done, bad;
 
-  tb_hbmch_nat #(.CB(CB), .CAW(CAW), .POST(WPOST), .XSW(XSW), .RHB(RHB), .WHB(WHB)) u_acc (
+  tb_hbmch_nat #(.CB(CB), .CAW(CAW), .POST(WPOST), .XSW(XSW), .RHB(RHB), .WHB(WHB), .ABW(ABW)) u_acc (
     .clk, .rst, .n_cvalid(ncv), .n_cready(ncr), .n_cwe(ncwe), .n_caddr(nca), .n_csrc(ncsrc),
     .n_cslot(ncslot), .n_wvalid(nwv), .n_wready(nwr), .n_wfree(8'(nwfree)), .n_wdata(nwd), .n_wmask(nwm),
     .n_rvalid(nrv), .n_rdata(nrd), .n_wdone(nwdone), .aclk, .p_we(pwe), .p_q(pq), .p_slot(pslot),
     .p_d(pd), .p_cntg(pcntg), .crst(u_ch.a_crst), .wap(wap_all), .done, .bad);
 
-  otpu_hbm_ch #(.CB(CB), .CAW(CAW), .PC(5'd3), .ARD(ARD), .WOT(WOT), .NBK(NBK), .WDD(WDD),
-                .WPOST(WPOST), .N(N), .WH(WH), .PST(PST), .AWD(AWD), .XSW(XSW), .RHB(RHB), .WHB(WHB),
-                .CPY(CPY)) u_ch (
+  otpu_hbm_ch #(.CB(CB), .ABW(ABW), .CAW(CAW), .PC(PC), .ROT(ROT), .J(3'd0), .ARD(ARD), .WOT(WOT),
+                .NBK(NBK), .WDD(WDD), .WPOST(WPOST), .N(N), .WH(WH), .PST(PST), .AWD(AWD), .XSW(XSW),
+                .RHB(RHB), .WHB(WHB), .CPY(CPY), .OAW(ROT ? 33 : 34)) u_ch (
     .clk, .rst, .n_cvalid(ncv), .n_cready(ncr), .n_cwe(ncwe), .n_caddr(nca), .n_csrc(ncsrc),
     .n_cslot(ncslot), .n_wvalid(nwv), .n_wready(nwr), .n_wfree(nwfree), .n_wdata(nwd), .n_wmask(nwm),
     .n_rvalid(nrv), .n_rdata(nrd), .n_wdone(nwdone), .n_err(nerr),
@@ -152,7 +156,7 @@ module tb_hbmch #(
     .m_arvalid(arv), .m_arready(arr), .m_araddr(ara), .m_arlen(arl),
     .m_rvalid(rv), .m_rready(rr), .m_rdata(rd), .m_rresp(rre), .m_rlast(rl), .ev, .ev_n);
 
-  otpu_hbm_model #(.BEATS(1 << 16), .PC(5'd3)) u_mem (
+  otpu_hbm_model #(.BEATS(1 << 16), .PC(PC), .DB(ABW), .ROT(ROT)) u_mem (
     .clk(aclk), .rst(arst), .dump(1'b0),
     .awvalid(awv), .awready(awr), .awid(6'd0), .awaddr(awa), .awlen(awl),
     .wvalid(wv), .wready(wr), .wdata(wd), .wstrb(ws), .wlast(wl),
@@ -230,7 +234,8 @@ module tb_hbmch_nat #(
   parameter bit POST = 1'b0,                   // write data posted on n_wfree (tb_hbmch WPOST)
   parameter int XSW = 9,                       // a posted read's lane RAM entry's bits
   parameter bit RHB = 1'b0,                    // read data in half beats (tb_hbmch RHB)
-  parameter bit WHB = 1'b0                     // posted write data in half beats (tb_hbmch WHB)
+  parameter bit WHB = 1'b0,                    // posted write data in half beats (tb_hbmch WHB)
+  parameter int ABW = 256                      // the AXI port's data bits (posted beats' width)
 ) (
   input  logic            clk,
   input  logic            rst,
@@ -250,16 +255,18 @@ module tb_hbmch_nat #(
   input  logic [15:0]     n_wdone,
   input  logic            aclk,                // posted reads' beats (otpu_hbm_ch p_*)
   input  logic            p_we,
-  input  logic [1:0][CB/32-1:0] p_q,         // one-hot with p_we, else 0; two copies
+  input  logic [1:0][CB/(ABW/8)-1:0] p_q,    // one-hot with p_we, else 0; two copies
   input  logic [4:0][XSW-1:0] p_slot,            // five copies
-  input  logic [255:0]    p_d,
+  input  logic [ABW-1:0]  p_d,
   input  logic [XSW+1:0]  p_cntg,
   input  logic            crst,                // the bridge's core side in reset
   input  longint          wap,                 // the model's W beats landed
   output logic            done,
   output logic            bad
 );
-  localparam int K = CB / 32;
+  localparam int K = CB / (ABW / 8);
+  localparam int QPL = ABW / 256;              // 256-bit quarters a posted beat
+  localparam int NQ = CB / 32;                 // quarters a native beat
   localparam int NBM = 8192;                   // the most beats a window may have
   logic [7:0] sh [NBM * CB];
   bit         unk [NBM * CB];
@@ -351,8 +358,8 @@ module tb_hbmch_nat #(
     if (p_q[1] != p_q[0] || p_slot != {5{p_slot[0]}})
       $fatal(1, "tb_hbmch: p_q / p_slot's copies differ (%h, %h)", p_q, p_slot);
     if (p_we) begin
-      lram[p_slot[0]][256 * $clog2(p_q[0]) +: 256] <= p_d;
-      lqn[p_slot[0]] <= lqn[p_slot[0]] + 1;
+      lram[p_slot[0]][256 * QPL * $clog2(p_q[0]) +: ABW] <= p_d;
+      lqn[p_slot[0]] <= lqn[p_slot[0]] + QPL;
     end
   end
   logic [XSW+1:0] pc_s1 = '0, pc_s2 = '0, pc_b = '0;
@@ -444,7 +451,7 @@ module tb_hbmch_nat #(
             if (nerr < 20) $display("ERROR %s: p_cnt steps with no posted read given", NAME);
             nerr++;
           end else begin
-            if (lqn[pq[0].slot] - pq[0].q0 != longint'(K)) begin
+            if (lqn[pq[0].slot] - pq[0].q0 != longint'(NQ)) begin
               if (nerr < 20)
                 $display("ERROR %s: posted beat %0d (entry %0d) counted with %0d quarters written", NAME,
                          pq[0].b, pq[0].slot, lqn[pq[0].slot] - pq[0].q0);

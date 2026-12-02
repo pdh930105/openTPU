@@ -262,8 +262,12 @@ module otpu_fpga_top_bcu_wg #(
   localparam int DL  = CL + $clog2(2 * S);  // a DIMM's (its 2 S channels'): a DMA window's
   localparam int MAW = DL >= 33 ? DL : 33;  // S_AXI_H / S_AXI_P (the MIGs' AXI side)
 `ifdef OTPU_WG_HBM
-  // the ports' global addresses: the pair's (and the host's remapped) 2 GiB window at d x 2 GiB
-  logic [3:0][MAW-1:0] sp_gawaddr, sp_garaddr, hg_gawaddr, hg_garaddr;
+  // the host's window at d x 2 GiB: its offset's two channels (s = a[DL-1]) and the bit 12 window
+  // position, remapped into the ports' global addresses (remap, the bridge's ROT map)
+  logic [3:0][MAW-1:0] hg_gawaddr, hg_garaddr;
+  initial if (DL != 31 || MAW != 33)
+    $fatal(1, "otpu_fpga_top_bcu_wg: the HBM's windows are 2 GiB at 33 bits (DL %0d, MAW %0d)",
+           DL, MAW);
 `endif
   // DIMM d's slot (the DMA window whose channels it holds: DMAP's inverse)
   function automatic int slot_of(input int d);
@@ -282,6 +286,7 @@ module otpu_fpga_top_bcu_wg #(
   logic [3:0] hg_awvalid, hg_awready, hg_wvalid, hg_wready, hg_wlast, hg_bvalid, hg_bready;
   logic [3:0] hg_arvalid, hg_arready, hg_rvalid, hg_rready, hg_rlast;
   // the pairs' ports (otpu_bcu_wg_sys m_*), aclk
+`ifndef OTPU_WG_HBM
   logic [3:0]        p_awvalid, p_awready, p_wvalid, p_wready, p_wlast, p_bvalid, p_bready;
   logic [3:0]        p_arvalid, p_arready, p_rvalid, p_rready, p_rlast;
   logic [3:0][3:0]   p_awid, p_arid, p_bid, p_rid;
@@ -290,6 +295,17 @@ module otpu_fpga_top_bcu_wg #(
   logic [3:0][511:0] p_wdata, p_rdata;
   logic [3:0][63:0]  p_wstrb;
   logic [3:0][1:0]   p_bresp, p_rresp;
+`else
+  // the HBM channels' ports (otpu_bcu_wg_sys m_*: 8, AXI3 512 bits, aclk, no IDs; the address is
+  // the bridge's global one, {j, o[29], o[12], o[28:13], o[11:0]})
+  logic [7:0]        p_awvalid, p_awready, p_wvalid, p_wready, p_wlast, p_bvalid, p_bready;
+  logic [7:0]        p_arvalid, p_arready, p_rvalid, p_rready, p_rlast;
+  logic [7:0][32:0]  p_awaddr, p_araddr;
+  logic [7:0][3:0]   p_awlen, p_arlen;
+  logic [7:0][511:0] p_wdata, p_rdata;
+  logic [7:0][63:0]  p_wstrb;
+  logic [7:0][1:0]   p_bresp, p_rresp;
+`endif
   // the host's DMA at aclk (M_AXI_H<d>: sc_h<d>'s, 512 bits) into the hmuxes
 `ifndef OTPU_WG_HBM
   logic [3:0]          ha_awvalid, ha_awready, ha_wvalid, ha_wready, ha_wlast, ha_bvalid, ha_bready;
@@ -315,6 +331,13 @@ module otpu_fpga_top_bcu_wg #(
   // burst stays whole; the channel byte's bit k from 12 up at the DIMM's k + DL - CL)
   localparam int WB = BHW != 0 ? BHW : 14, HB = BHW != 0 ? BHB : 13;    // (BHW 0: indices in range)
   function automatic logic [MAW-1:0] remap(input logic [DL-1:0] a);
+`ifdef OTPU_WG_HBM
+    // the HBM's 4-pseudo-channel interleave as the bridges make it (otpu_hbm_ac ROT): the window
+    // offset's channel s = a[DL-1] keeps its bit, its 1 GiB byte o = a[DL-2:0] at
+    // {o[29], o[12], o[28:13], o[11:0]}: the 4 KiB page's bit at 12, the pseudo-channels' two at
+    // bits 29 (the halves) and 12 (the pages), the rest in place
+    return MAW'({a[DL-1], a[DL-2], a[12], a[DL-3:13], a[11:0]});
+`else
     logic [DL-1:0] d;
     d = {a[CL-1:12], a[DL-1:CL], a[11:0]};
     if (BHW != 0 && a[CL-1:WB] == '0) begin
@@ -322,14 +345,13 @@ module otpu_fpga_top_bcu_wg #(
       d[WB-1+DL-CL] = a[HB-(DL-CL)];
     end
     return MAW'(d);
+`endif
   endfunction
 
 `ifdef OTPU_WG_HBM
-  // port d's global address: the pair's interleave (otpu_mig_pair: {a[CL-1:12], s, a[11:0]}) or
-  // the host's remap of its window offset, plus d x 2 GiB
+  // the host's window offset's global address, plus d x 2 GiB (the bridges' own addresses are
+  // already global: PC 0, ROT, J = the channel)
   for (genvar d = 0; d < 4; d++) begin : g_gaddr
-    assign sp_gawaddr[d] = MAW'(p_awaddr[d]) + (MAW'(d) << 31);
-    assign sp_garaddr[d] = MAW'(p_araddr[d]) + (MAW'(d) << 31);
     assign hg_gawaddr[d] = remap(hg_awaddr[d]) + (MAW'(d) << 31);
     assign hg_garaddr[d] = remap(hg_araddr[d]) + (MAW'(d) << 31);
   end
@@ -377,7 +399,7 @@ module otpu_fpga_top_bcu_wg #(
 // the pair's port and the host's window straight to the two slaves of sc_p<d>, both at their
 // global addresses (the pair-local offset plus d x 2 GiB).
 `ifndef OTPU_WG_HBM
-`define BD_AXI(D) \
+`define BD_AXI(D, C0, C1) \
     .mig_rst``D(mig_rst[D]), .sc_rstn``D(sc_rstn[D]), .calib``D(calib[D]), \
     .M_AXI_DMA``D``_awaddr(dm_awaddr[D]), .M_AXI_DMA``D``_awlen(dm_awlen[D]), \
     .M_AXI_DMA``D``_awvalid(dm_awvalid[D]), .M_AXI_DMA``D``_awready(dm_awready[D]), \
@@ -429,7 +451,24 @@ module otpu_fpga_top_bcu_wg #(
     .S_AXI_P``D``_rresp(sp_rresp[D]), .S_AXI_P``D``_rlast(sp_rlast[D]), \
     .S_AXI_P``D``_rvalid(sp_rvalid[D]), .S_AXI_P``D``_rready(sp_rready[D])
 `else
-`define BD_AXI(D) \
+// one channel's slave (S_AXI_P<D>_<C>: AXI3, 512 bits, no IDs, the bridge's global address) at
+// p_*[I], the top's port group D's channels I = 2 D and 2 D + 1
+`define HBM_CH(D, C, I) \
+    .S_AXI_P``D``_``C``_awaddr(p_awaddr[``I``]), .S_AXI_P``D``_``C``_awlen(p_awlen[``I``]), \
+    .S_AXI_P``D``_``C``_awsize(3'd6), .S_AXI_P``D``_``C``_awburst(2'b01), \
+    .S_AXI_P``D``_``C``_awvalid(p_awvalid[``I``]), .S_AXI_P``D``_``C``_awready(p_awready[``I``]), \
+    .S_AXI_P``D``_``C``_wdata(p_wdata[``I``]), .S_AXI_P``D``_``C``_wstrb(p_wstrb[``I``]), \
+    .S_AXI_P``D``_``C``_wlast(p_wlast[``I``]), .S_AXI_P``D``_``C``_wvalid(p_wvalid[``I``]), \
+    .S_AXI_P``D``_``C``_wready(p_wready[``I``]), \
+    .S_AXI_P``D``_``C``_bresp(p_bresp[``I``]), .S_AXI_P``D``_``C``_bvalid(p_bvalid[``I``]), \
+    .S_AXI_P``D``_``C``_bready(p_bready[``I``]), \
+    .S_AXI_P``D``_``C``_araddr(p_araddr[``I``]), .S_AXI_P``D``_``C``_arlen(p_arlen[``I``]), \
+    .S_AXI_P``D``_``C``_arsize(3'd6), .S_AXI_P``D``_``C``_arburst(2'b01), \
+    .S_AXI_P``D``_``C``_arvalid(p_arvalid[``I``]), .S_AXI_P``D``_``C``_arready(p_arready[``I``]), \
+    .S_AXI_P``D``_``C``_rdata(p_rdata[``I``]), .S_AXI_P``D``_``C``_rresp(p_rresp[``I``]), \
+    .S_AXI_P``D``_``C``_rlast(p_rlast[``I``]), .S_AXI_P``D``_``C``_rvalid(p_rvalid[``I``]), \
+    .S_AXI_P``D``_``C``_rready(p_rready[``I``])
+`define BD_AXI(D, C0, C1) \
     .sc_rstn``D(sc_rstn[D]), \
     .M_AXI_DMA``D``_awaddr(dm_awaddr[D]), .M_AXI_DMA``D``_awlen(dm_awlen[D]), \
     .M_AXI_DMA``D``_awvalid(dm_awvalid[D]), .M_AXI_DMA``D``_awready(dm_awready[D]), \
@@ -455,22 +494,9 @@ module otpu_fpga_top_bcu_wg #(
     .S_AXI_H``D``_rdata(hg_rdata[D]), .S_AXI_H``D``_rresp(hg_rresp[D]), \
     .S_AXI_H``D``_rlast(hg_rlast[D]), .S_AXI_H``D``_rvalid(hg_rvalid[D]), \
     .S_AXI_H``D``_rready(hg_rready[D]), \
-    .S_AXI_P``D``_awid(p_awid[D]), .S_AXI_P``D``_awaddr(sp_gawaddr[D]), \
-    .S_AXI_P``D``_awlen(p_awlen[D]), .S_AXI_P``D``_awsize(3'd6), .S_AXI_P``D``_awburst(2'b01), \
-    .S_AXI_P``D``_awvalid(p_awvalid[D]), .S_AXI_P``D``_awready(p_awready[D]), \
-    .S_AXI_P``D``_wdata(p_wdata[D]), .S_AXI_P``D``_wstrb(p_wstrb[D]), \
-    .S_AXI_P``D``_wlast(p_wlast[D]), .S_AXI_P``D``_wvalid(p_wvalid[D]), \
-    .S_AXI_P``D``_wready(p_wready[D]), .S_AXI_P``D``_bid(p_bid[D]), \
-    .S_AXI_P``D``_bresp(p_bresp[D]), .S_AXI_P``D``_bvalid(p_bvalid[D]), \
-    .S_AXI_P``D``_bready(p_bready[D]), \
-    .S_AXI_P``D``_arid(p_arid[D]), .S_AXI_P``D``_araddr(sp_garaddr[D]), \
-    .S_AXI_P``D``_arlen(p_arlen[D]), .S_AXI_P``D``_arsize(3'd6), .S_AXI_P``D``_arburst(2'b01), \
-    .S_AXI_P``D``_arvalid(p_arvalid[D]), .S_AXI_P``D``_arready(p_arready[D]), \
-    .S_AXI_P``D``_rid(p_rid[D]), .S_AXI_P``D``_rdata(p_rdata[D]), \
-    .S_AXI_P``D``_rresp(p_rresp[D]), .S_AXI_P``D``_rlast(p_rlast[D]), \
-    .S_AXI_P``D``_rvalid(p_rvalid[D]), .S_AXI_P``D``_rready(p_rready[D])
+    `HBM_CH(D, 0, 2*D), `HBM_CH(D, 1, 2*D+1)
 `endif
-`define BD_DIMM(D) `BD_DDR(D)`BD_AXI(D)
+`define BD_DIMM(D, C0, C1) `BD_DDR(D)`BD_AXI(D, C0, C1)
   otpu_bdw_wrapper u_bd (
     .pcie_refclk_clk_p(pcie_refclk_p), .pcie_refclk_clk_n(pcie_refclk_n),
     .pcie_perstn(pcie_perst_n),
@@ -485,11 +511,14 @@ module otpu_fpga_top_bcu_wg #(
     .init_clk,
 `endif
     `BD_LITE(M_AXI_CTL, ctl), `BD_LITE(M_AXI_BMC, bmc), `BD_LITE(M_AXI_GOV, gv),
-    `BD_DIMM(0), `BD_DIMM(1), `BD_DIMM(2), `BD_DIMM(3));
+    `BD_DIMM(0, 0, 1), `BD_DIMM(1, 2, 3), `BD_DIMM(2, 4, 5), `BD_DIMM(3, 6, 7));
 `undef BD_LITE
 `undef BD_DDR
 `undef BD_AXI
 `undef BD_DIMM
+`ifdef OTPU_WG_HBM
+`undef HBM_CH
+`endif
 
   // resets: synchronous, active high, one register each
   logic core_rst, xrst;
@@ -780,13 +809,18 @@ module otpu_fpga_top_bcu_wg #(
   // and the pairs' R through a register a bridge (PRS: B1r's hmux R rings into the pairs' FIFOs)
 `ifdef OTPU_WG_HBM
   localparam int DDR_MTS = 0;            // no DDR3/DDR4: CAPS bit3 clear, DDR_MTS 0
+  localparam int SYS_ABW = 512;          // the bridges' AXI ports: 64-byte beats
+  localparam int SYS_XQB = 1;            // a posted beat in 2 writes of 32 bytes
 `else
   localparam int DDR_MTS = 2400;
+  localparam int SYS_ABW = 256;
+  localparam int SYS_XQB = 2;
 `endif
   otpu_bcu_wg_sys #(.S(S), .NCH(8), .CB(128), .CAW(CAW), .CORE_KHZ(CORE_KHZ),
                     .CORE_KHZ1(CORE_KHZ1), .DDR_MTS(DDR_MTS), .WCP(S == 2 ? 4 : 0),
                     .RCP(S == 2 ? 4 : 0), .WOC(S == 2 ? 4 : 1), .PRS(S == 2),
-                    .RLY(RLY), .DMAP(DMAP), .BHW(BHW), .BHB(BHB), .NCARDS(NCARDS)) u_sys (
+                    .RLY(RLY), .DMAP(DMAP), .BHW(BHW), .BHB(BHB), .NCARDS(NCARDS),
+                    .ABW(SYS_ABW), .NAT_XQB(SYS_XQB)) u_sys (
     .clk(acc_clk), .clk_f(acc_clk2x), .rst(acc_rst), .ctl_mrst(core_rst), .aclk,
     .arst(~dimm_live), .calib(dimm_up), .temp({device_temp, 2'b00}), .led(board_led),
     .x2_s_tdata, .x2_s_tvalid, .x2_s_tlast, .x2_s_tready,
@@ -799,12 +833,21 @@ module otpu_fpga_top_bcu_wg #(
     .s_ctl_bready(ac_bready), .s_ctl_araddr(ac_araddr), .s_ctl_arvalid(ac_arvalid),
     .s_ctl_arready(ac_arready), .s_ctl_rdata(ac_rdata), .s_ctl_rresp(ac_rresp),
     .s_ctl_rvalid(ac_rvalid), .s_ctl_rready(ac_rready),
+`ifndef OTPU_WG_HBM
     .m_awvalid(p_awvalid), .m_awready(p_awready), .m_awid(p_awid), .m_awaddr(p_awaddr),
     .m_awlen(p_awlen), .m_wvalid(p_wvalid), .m_wready(p_wready), .m_wdata(p_wdata),
     .m_wstrb(p_wstrb), .m_wlast(p_wlast), .m_bvalid(p_bvalid), .m_bready(p_bready),
     .m_bid(p_bid), .m_bresp(p_bresp), .m_arvalid(p_arvalid), .m_arready(p_arready),
     .m_arid(p_arid), .m_araddr(p_araddr), .m_arlen(p_arlen), .m_rvalid(p_rvalid),
     .m_rready(p_rready), .m_rid(p_rid), .m_rdata(p_rdata), .m_rresp(p_rresp), .m_rlast(p_rlast));
+`else
+    .m_awvalid(p_awvalid), .m_awready(p_awready), .m_awaddr(p_awaddr), .m_awlen(p_awlen),
+    .m_wvalid(p_wvalid), .m_wready(p_wready), .m_wdata(p_wdata), .m_wstrb(p_wstrb),
+    .m_wlast(p_wlast), .m_bvalid(p_bvalid), .m_bready(p_bready), .m_bresp(p_bresp),
+    .m_arvalid(p_arvalid), .m_arready(p_arready), .m_araddr(p_araddr), .m_arlen(p_arlen),
+    .m_rvalid(p_rvalid), .m_rready(p_rready), .m_rdata(p_rdata), .m_rresp(p_rresp),
+    .m_rlast(p_rlast));
+`endif
 
 `ifndef OTPU_WG_HBM
   // ---- each DIMM's port: its pair and the host's DMA at aclk (M_AXI_H<d>) onto S_AXI_P<d>, reset

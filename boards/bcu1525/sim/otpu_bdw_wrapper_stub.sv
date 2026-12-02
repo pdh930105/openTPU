@@ -56,8 +56,20 @@ module otpu_bdw_wrapper #(parameter int PCIE_LANES = 16, parameter int AXB = 512
   output logic [1:0]      P``_bresp, P``_rresp, \
   output logic [DW-1:0]   P``_rdata
 `ifdef OTPU_WG_HBM
-// the HBM has no DDR4 pins (its I/O is inside the block design)
+// the HBM has no DDR4 pins (its I/O is inside the block design). Each port group D has its two
+// channels' slaves (S_AXI_P<D>_0 and _1): AXI3, 512 bits, no IDs, 33-bit addresses, 4-bit lengths
 `define STUB_DDR(D)
+`define STUB_P3(P) \
+  input  logic [`OTPU_WG_STUB_MAW-1:0] P``_awaddr, P``_araddr, \
+  input  logic [3:0]      P``_awlen, P``_arlen, \
+  input  logic [2:0]      P``_awsize, P``_arsize, \
+  input  logic [1:0]      P``_awburst, P``_arburst, \
+  input  logic            P``_awvalid, P``_arvalid, P``_wvalid, P``_wlast, P``_bready, P``_rready, \
+  input  logic [511:0]    P``_wdata, \
+  input  logic [63:0]     P``_wstrb, \
+  output logic            P``_awready, P``_arready, P``_wready, P``_bvalid, P``_rvalid, P``_rlast, \
+  output logic [1:0]      P``_bresp, P``_rresp, \
+  output logic [511:0]    P``_rdata
 `define STUB_D(D) \
   output logic [63:0]  M_AXI_DMA``D``_awaddr, M_AXI_DMA``D``_araddr, \
   output logic [7:0]   M_AXI_DMA``D``_awlen, M_AXI_DMA``D``_arlen, \
@@ -70,9 +82,8 @@ module otpu_bdw_wrapper #(parameter int PCIE_LANES = 16, parameter int AXB = 512
   input  logic [1:0]   M_AXI_DMA``D``_bresp, M_AXI_DMA``D``_rresp, \
   input  logic [AXB-1:0]   M_AXI_DMA``D``_rdata, \
   `STUB_S(S_AXI_H``D, AXB, 0), \
-  `STUB_S(S_AXI_P``D, 512, 4), \
-  input  logic [3:0]  S_AXI_P``D``_awid, S_AXI_P``D``_arid, \
-  output logic [3:0]  S_AXI_P``D``_bid, S_AXI_P``D``_rid
+  `STUB_P3(S_AXI_P``D``_0), \
+  `STUB_P3(S_AXI_P``D``_1)
 `else
 `ifdef OTPU_WG_ECC
 // the MIG's RDIMM ports (72 data bits, 18 strobe pairs, par; one rank: CS_WIDTH, CKE_WIDTH and

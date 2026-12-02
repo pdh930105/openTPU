@@ -1559,7 +1559,11 @@ def test_u50_floorplan_top_and_bd_tcl():
     assert "alveo_u50_wg_top" in tp and "incr ::otpu::ok(alveo_u50_wg_top)" in tp
     bd = (U50 / "vivado" / "bd_wg_u50.tcl").read_text()
     assert 'ip_vlnv hbm]' in bd and "USER_APB_EN {false}" in bd
-    assert "NUM_SI {2} CONFIG.NUM_MI {8} CONFIG.NUM_CLKS {2}" in bd
+    assert "NUM_SI {3} CONFIG.NUM_MI {8} CONFIG.NUM_CLKS {2}" in bd
+    # the two accelerator slaves a port: AXI3, 512 bits, no IDs (the bridges' ports)
+    assert "CONFIG.PROTOCOL AXI3 CONFIG.DATA_WIDTH 512 CONFIG.ADDR_WIDTH 33" in bd
+    assert "CONFIG.ID_WIDTH 0" in bd
+    assert 'S_AXI_P${d}_$c' in bd and "S_AXI_P${d}_0" in bd and "S_AXI_P${d}_1" in bd
     assert "CONFIG.pl_link_cap_max_link_width \"X$PCIE_LANES\"" in bd
     assert "PCIE4C_X1Y0" in bd and "CONFIG.en_gt_selection" not in bd
     # the HBM build emits WG_BD/WG_HBM and no MIG/hmux RTL

@@ -7,16 +7,17 @@
 # The HBM IP is the plain "hbm:1.0", not the Vitis shell's hbm_memory_subsystem:2.0 (RDI-only: it
 # cannot be instantiated in a plain project). Its AXI side is AXI3, 256 bits; one pseudo-channel
 # (256 MiB) a port, 32 of them. The U50's memory plan (docs/alveo_u50.md): the WG accelerator's 8
-# channels (otpu_bcu_wg_sys's 4 pairs, S_AXI_P<d>) and the host's DMA (S_AXI_H<d>) share port d's
-# SmartConnect (2 SIs), which fans out to pseudo-channels 8d .. 8d+7 (M00 .. M07), each a 256 MiB
-# segment at its fixed address: the global 33-bit address d x 2 GiB + k x 256 MiB.
+# channels (otpu_bcu_wg_sys's 8 AXI3 bridges, S_AXI_P<d>_<c>) and the host's DMA (S_AXI_H<d>)
+# share port d's SmartConnect (3 SIs), which fans out to pseudo-channels 8d .. 8d+7 (M00 .. M07),
+# each a 256 MiB segment at its fixed address: the global 33-bit address d x 2 GiB + k x 256 MiB.
 #
-# Address: the top (otpu_fpga_top_bcu_wg, OTPU_WG_HBM) remaps the host's window and the pair's
-# address into that global form. Port d's two virtual channels -- s = 0, 1 -- interleave at 4 KiB
-# (the pair's {o[CL-1:12], s, o[11:0]}), so each 1 GiB channel is striped across all 8 of the port's
-# pseudo-channels, 128 MiB in each 256 MiB one (the pseudo-channel select is o[29:27], the channel
-# bit 12 inside it). The host's DMA takes the same permutation (the top's remap) and reaches channel
-# j = 2 d + s at j x 1 GiB, as the WG targets' layout has it.
+# Address: the top (otpu_fpga_top_bcu_wg, OTPU_WG_HBM) remaps the host's window into that global
+# form, and each bridge emits it itself (otpu_hbm_ac's ROT map). Channel j = 2 d + c, byte o of its
+# 1 GiB at {j, o[29], o[12], o[28:13], o[11:0]}: the four pseudo-channels at {o[29], o[12]} (the
+# segment's bits 29:28), each a 4 KiB interleave (the low 12 bits in place, the page's 16 bits above
+# them), so a linear stream keeps two pseudo-channels busy, 64 bytes a cycle. The host's DMA takes
+# the same permutation (remap_v2) and reaches channel j at j x 1 GiB, as the WG targets' layout has
+# it.
 #
 # External interfaces:
 #   M_AXI_CTL / M_AXI_GOV / M_AXI_BMC   AXI4-Lite masters -> the accelerator's control registers,
@@ -27,8 +28,9 @@
 #   S_AXI_H<d>    AXI4 slaves, 512 bits, no IDs, 33-bit addresses, xdma_aclk: the top's host
 #                 bursts for port d (gate, remap and the port's d x 2 GiB already applied), S01 of
 #                 sc_p<d> (the clock crossing), decoding the same 8 pseudo-channels as the pair
-#   S_AXI_P<d>    AXI4 slaves, 512 bits, 4 ID bits, 33-bit addresses, aclk: port d's pair
-#                 (otpu_bcu_wg_sys's m_*), S00 of sc_p<d>, decoding the same 8 pseudo-channels
+#   S_AXI_P<d>_<c> AXI3 slaves, 512 bits, no IDs, 33-bit addresses, aclk: port d's two channels
+#                 (otpu_bcu_wg_sys's m_*, the bridge's global one), S00/S01 of sc_p<d>, each
+#                 decoding its stack's 4 pseudo-channels (the other 4 unused)
 #   sc_rstn<d>    port d's AXI path in reset (aclk, active low; the top's: the port is live)
 #   hbm_done0/1   the HBM's APB initialization complete (1 per stack)
 #   hbm_cattrip0/1 the HBM's DRAM over-temperature trips
@@ -128,11 +130,14 @@ foreach d {0 1 2 3} {
     CONFIG.ID_WIDTH 0 CONFIG.HAS_LOCK 0 CONFIG.HAS_PROT 0 CONFIG.HAS_CACHE 0 CONFIG.HAS_QOS 0 \
     CONFIG.HAS_REGION 0 CONFIG.SUPPORTS_NARROW_BURST 0 CONFIG.FREQ_HZ $XDMA_HZ] $h
   lappend hosts S_AXI_H$d
-  set p [create_bd_intf_port -mode Slave -vlnv xilinx.com:interface:aximm_rtl:1.0 S_AXI_P$d]
-  set_property -dict [list CONFIG.PROTOCOL AXI4 CONFIG.DATA_WIDTH 512 CONFIG.ADDR_WIDTH 33 \
-    CONFIG.ID_WIDTH 4 CONFIG.HAS_LOCK 0 CONFIG.HAS_PROT 0 CONFIG.HAS_CACHE 0 CONFIG.HAS_QOS 0 \
-    CONFIG.HAS_REGION 0 CONFIG.FREQ_HZ $ACLK_HZ] $p
-  lappend pairs S_AXI_P$d
+  # port d's two channels: each its own AXI3 slave (a bridge's 64-byte beats, no IDs)
+  foreach c {0 1} {
+    set p [create_bd_intf_port -mode Slave -vlnv xilinx.com:interface:aximm_rtl:1.0 S_AXI_P${d}_$c]
+    set_property -dict [list CONFIG.PROTOCOL AXI3 CONFIG.DATA_WIDTH 512 CONFIG.ADDR_WIDTH 33 \
+      CONFIG.ID_WIDTH 0 CONFIG.HAS_LOCK 0 CONFIG.HAS_PROT 0 CONFIG.HAS_CACHE 0 CONFIG.HAS_QOS 0 \
+      CONFIG.HAS_REGION 0 CONFIG.SUPPORTS_NARROW_BURST 0 CONFIG.FREQ_HZ $ACLK_HZ] $p
+    lappend pairs S_AXI_P${d}_$c
+  }
 }
 set_property CONFIG.ASSOCIATED_BUSIF [join $lites :] [get_bd_ports core_clk]
 set_property CONFIG.ASSOCIATED_RESET {core_rstn} [get_bd_ports core_clk]
@@ -270,15 +275,17 @@ foreach i {0 1} {
   connect_bd_net [get_bd_pins hbm_0/DRAM_${i}_STAT_TEMP] [get_bd_ports hbm_temp$i]
 }
 foreach d {0 1 2 3} {
-  # port d: the accelerator's pair (S00, aclk) and the host's DMA (S01, xdma_aclk) into 8
+  # port d: its two channels' slaves (S00 and S01, aclk: each a 512-bit AXI3 port from its bridge,
+  # the address the bridge's global one) and the host's DMA (S02, xdma_aclk) into 8
   # pseudo-channels (aclk); one SmartConnect does the clock crossing and the 512 -> 256 widening
   set sc [create_bd_cell -type ip -vlnv [ip_vlnv smartconnect] sc_p$d]
-  set_property -dict [list CONFIG.NUM_SI {2} CONFIG.NUM_MI {8} CONFIG.NUM_CLKS {2}] $sc
+  set_property -dict [list CONFIG.NUM_SI {3} CONFIG.NUM_MI {8} CONFIG.NUM_CLKS {2}] $sc
   connect_bd_net [get_bd_pins clk_wiz_0/aclk] [get_bd_pins sc_p$d/aclk]
   connect_bd_net [get_bd_pins xdma_0/axi_aclk] [get_bd_pins sc_p$d/aclk1]
   connect_bd_net [get_bd_ports sc_rstn$d] [get_bd_pins sc_p$d/aresetn]
-  connect_bd_intf_net [get_bd_intf_ports S_AXI_P$d] [get_bd_intf_pins sc_p$d/S00_AXI]
-  connect_bd_intf_net [get_bd_intf_ports S_AXI_H$d] [get_bd_intf_pins sc_p$d/S01_AXI]
+  connect_bd_intf_net [get_bd_intf_ports S_AXI_P${d}_0] [get_bd_intf_pins sc_p$d/S00_AXI]
+  connect_bd_intf_net [get_bd_intf_ports S_AXI_P${d}_1] [get_bd_intf_pins sc_p$d/S01_AXI]
+  connect_bd_intf_net [get_bd_intf_ports S_AXI_H$d] [get_bd_intf_pins sc_p$d/S02_AXI]
   for {set k 0} {$k < 8} {incr k} {
     set mi [expr {8 * $d + $k}]
     set mi_name [format M%02d_AXI $k]
@@ -288,7 +295,7 @@ foreach d {0 1 2 3} {
     connect_bd_net [get_bd_ports sc_rstn$d] [get_bd_pins [format hbm_0/AXI_%02d_ARESET_N $mi]]
     set seg [get_bd_addr_segs hbm_0/$hp/HBM_MEM[format %02d $mi]]
     set off [format 0x%08X [expr {$d * 0x80000000 + $k * 0x10000000}]]
-    foreach si [list S_AXI_P$d S_AXI_H$d] {
+    foreach si [list S_AXI_P${d}_0 S_AXI_P${d}_1 S_AXI_H$d] {
       assign_bd_address -offset $off -range 256M \
         -target_address_space [get_bd_addr_spaces $si] $seg -force
     }
@@ -392,7 +399,7 @@ foreach p $hosts {
 }
 # each port's 8 pseudo-channel segments at the fixed global addresses, both slaves
 foreach si [concat $pairs $hosts] {
-  set d [string index $si end]
+  set d [string index $si 7]
   set offs {}
   foreach s [get_bd_addr_segs -of_objects [get_bd_addr_spaces $si]] {
     lappend offs [expr {[get_property OFFSET $s] / 0x10000000}]
@@ -403,5 +410,5 @@ foreach si [concat $pairs $hosts] {
     error "$si: its HBM segments at $offs, expected $want (256 MiB each of port $d)"
   }
 }
-puts "bd_wg_u50: S_AXI_P0..3 and S_AXI_H0..3 x 8 HBM pseudo-channels (256 MiB each, 8 GiB), M_AXI_DMA0..3 $AXI_BITS bits"
+puts "bd_wg_u50: S_AXI_P0..3_0/1 and S_AXI_H0..3 x 8 HBM pseudo-channels (256 MiB each, 8 GiB), M_AXI_DMA0..3 $AXI_BITS bits"
 save_bd_design

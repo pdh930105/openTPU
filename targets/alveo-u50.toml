@@ -4,25 +4,26 @@
 # (otpu_hbm_ch) is on the HBM IP's AXI3 side (hbm:1.0, 256-bit SAXI ports at aclk), not on a MIG:
 # the U50 has no DDR4 and no MIG (docs/alveo_u50.md).
 #
-# What the card is, and what the first image is (2026-12-02):
+# What the card is, and what the images are (2026-12-02):
 #   - XCU50 is `xcu50-fsvh2104-2-e`, two SLRs (HBM2 in SLR0), 8 GB HBM2, ~316 GB/s, PCIe Gen3 x16.
 #     The full part is LUT 871,680, DSP 5,952, BRAM 1,344, FF 1,743,360, URAM 640 (the Vitis
 #     platform's user region, shell excluded, is LUT 705,520 / DSP 4,920 / BRAM 1,116). This is a
-#     full custom bitstream, so the full part is the budget. The 100 MHz image synthesizes to
+#     full custom bitstream, so the full part is the budget. The 100 MHz v1 image synthesizes to
 #     452,430 LUTs (52% of the part), 566,540 FFs (33%), 1,504 DSPs (25%), 416.5 BRAM36 (31%) and
 #     156 URAMs (24%): it fits, and the 2 SLRs (vs the U250's 4) are the placement and timing risk.
-#   - The channel plan below is the first image's: 8 channels x 1 GiB, 128-byte beats, port W
-#     1 KiB/step. At 100 MHz that asks 102 GB/s of the HBM (12.8 GB/s a channel), inside its
-#     316 GB/s; at 150 MHz, 153.6 GB/s. Reaching that needs the channel bridge at 512 bits
-#     (otpu_hbm_ch is 256-bit today: 8 x 9.6 = 76.8 GB/s at 300 MHz aclk, the first image's
-#     ceiling). The wider bridge and the per-channel HBM ports are the second image's work.
+#   - The channel plan: 8 channels x 1 GiB, 128-byte beats, port W 1 KiB/step. At 100 MHz that
+#     asks 102 GB/s of the HBM (12.8 GB/s a channel), inside its 316 GB/s; at 150 MHz, 153.6 GB/s.
+#     v1 (otpu_hbm_ch 256 bits, four 512-bit AXI4 pairs) tops out at 8 x 32 B x 300 MHz = 76.8 GB/s,
+#     the U250's number. v2 is one 512-bit AXI3 bridge a channel and 8 HBM port SIs: 8 x 64 B x
+#     300 MHz = 153.6 GB/s on the AXI side (the IP's MIs are 256 bits; the card's sustained rate is
+#     unmeasured). v2 also widens the posted path (NAT_XQB 2 -> 1).
 #   - AW 33 (8 GiB), CAW 23 (1 GiB a channel: make_wg.py's from channel_bytes). The host's DMA
-#     reaches channel j at j x 1 GiB, as the WG targets' layout has it. A pair's two channels
-#     interleave at 4 KiB and are striped across the port's 8 HBM pseudo-channels (128 MiB in each
-#     256 MiB one), not four contiguous ones.
+#     reaches channel j at j x 1 GiB, as the WG targets' layout has it. v2's ROT map puts byte o of
+#     channel j at {j, o[29], o[12], o[28:13], o[11:0]}: the channel striped over its stack's four
+#     HBM pseudo-channels (256 MiB each) at 4 KiB, a burst whole inside one page.
 #
 # The block design (boards/alveo-u50/vivado/bd_wg_u50.tcl), the 2-SLR constraints and the 100 MHz
-# image are in (routed with DRC 0 and WNS +0.002 ns; docs/alveo_u50.md section 6.4). Nothing has
+# images are in (v1 routed with DRC 0 and WNS +0.002 ns; docs/alveo_u50.md section 6). Nothing has
 # been run on the card: the U50 has no JTAG (docs/alveo_u50.md).
 
 [target]

@@ -146,9 +146,12 @@
 // constraints are in boards/bcu1525/constraints/otpu_hbm_ch.tcl.
 module otpu_hbm_ch #(
   parameter int CB  = 128,                 // native beat bytes (64 or 128)
+  parameter int ABW = 256,                 // the AXI port's data bits (256 or 512)
   parameter int CAW = 22,                  // channel beat address bits (512 MiB / CB)
   parameter logic [4:0] PC = 5'd0,         // the pseudo-channel: AXI addresses PC x 2^29 + ...
   parameter int OAW = 34,                  // the AXI address's bits (PC x 2^(CAW + log2(CB)) + ...)
+  parameter bit ROT = 1'b0,                // the HBM 4-pseudo-channel interleave (see otpu_hbm_ac)
+  parameter logic [2:0] J = 3'd0,          // ROT: the channel's global index (the address's top bits)
   parameter int ARD = 64,                  // read-data FIFO, native beats (the read credits)
   parameter int CQD = 32,                  // command FIFO (core clock to aclk)
   parameter int WDD = 32,                  // write-data FIFO (RAM32M16's depth; the adapter's
@@ -192,9 +195,9 @@ module otpu_hbm_ch #(
   // p_q the quarter RAMs' 0, the remainder's field enables 1; p_slot quarter RAM g's g, the
   // remainder RAM's 4)
   output logic            p_we,
-  output logic [1:0][CB/32-1:0] p_q,
+  output logic [1:0][CB/(ABW/8)-1:0] p_q,
   output logic [4:0][XSW-1:0] p_slot,
-  output logic [255:0]    p_d,
+  output logic [ABW-1:0]  p_d,
   output logic [XSW+1:0]  p_cntg,
   // the HBM's AXI3 port, aclk (ID 0, AxSIZE 32 bytes, INCR: the top ties them)
   input  logic            aclk,
@@ -206,8 +209,8 @@ module otpu_hbm_ch #(
   output logic [3:0]      m_awlen,
   output logic            m_wvalid,
   input  logic            m_wready,
-  output logic [255:0]    m_wdata,
-  output logic [31:0]     m_wstrb,
+  output logic [ABW-1:0]  m_wdata,
+  output logic [ABW/8-1:0] m_wstrb,
   output logic            m_wlast,
   input  logic            m_bvalid,
   output logic            m_bready,
@@ -218,21 +221,23 @@ module otpu_hbm_ch #(
   output logic [3:0]      m_arlen,
   input  logic            m_rvalid,
   output logic            m_rready,
-  input  logic [255:0]    m_rdata,
+  input  logic [ABW-1:0]  m_rdata,
   input  logic [1:0]      m_rresp,
   input  logic            m_rlast,
   output logic [3:0]      ev,              // aclk pulses: {haz_w, cred_r, aw, ar}
-  output logic [$clog2(16 / (CB / 32)):0] ev_n
+  output logic [$clog2(512 / CB):0] ev_n
 );
-  localparam int WS = WH ? 145 : 289;      // W up the pipeline: a half or a whole AXI beat, a flag
+  localparam int AXB = ABW / 8;            // bytes an AXI beat (32 or 64)
+  localparam int WS = WH ? (9 * AXB / 2 + 1) : (9 * AXB + 1);  // W up the pipeline: a half or a
+                                           // whole AXI beat, a flag (288 / 576 bits, and the flag)
   localparam int FW = CAW + 4 + 1 + WS + 2;  // core half to AXI half: command, W, a free, the request
-  localparam int BW = 257 + 5;             // back: R, the two credits, a write beat, n_err, the hold
+  localparam int BW = 8 * AXB + 6;         // back: R, the two credits, a write beat, n_err, the hold
   logic           a_crst;                  // the core side in reset (tb_hbmch's master reads it)
   logic           c_v, c_we, c_seq, c_post, w_v, rf, rq;
   logic [CAW-1:0] c_a;
   logic [WS-1:0]  w_d;
   logic           r_v, cc, wc, bp, er, hd;
-  logic [255:0]   r_d;
+  logic [ABW-1:0] r_d;
   logic           c_v_a, c_we_a, c_seq_a, c_post_a, w_v_a, rf_a, rq_a;
   logic [CAW-1:0] c_a_a;
   logic [WS-1:0]  w_d_a;
@@ -241,7 +246,7 @@ module otpu_hbm_ch #(
   localparam int WC = CPY ? (WH ? 3 : 1) : 0;
   logic [(WC > 0 ? WC : 1)-1:0][1:0] w_c_a;
   logic           r_v_a, cc_a, wc_a, bp_a, er_a, hd_a;
-  logic [255:0]   r_d_a;
+  logic [ABW-1:0] r_d_a;
 
   // The halves and the pipeline keep their hierarchy through synthesis (KEEP_HIERARCHY; the
   // pipeline DONT_TOUCH too): the floorplan places them by name and the crossings' constraints
@@ -249,9 +254,9 @@ module otpu_hbm_ch #(
   // channels' u_rd / u_wd RAMs under u_mem instead (their crossings then timed as synchronous:
   // -1.29 ns at the core clock) and named some of one channel's stage registers another's.
   (* keep_hierarchy = "yes" *)
-  otpu_hbm_cs #(.CB(CB), .CAW(CAW), .PC(PC), .ARD(ARD), .CQD(CQD), .WDD(WDD), .WPOST(WPOST), .WH(WH),
-                .ACQ(ACQ), .AWD(AWD), .RCD(RCD), .PST(PST), .XSW(XSW), .RHB(RHB), .WHB(WHB),
-                .CPY(CPY)) u_cs (
+  otpu_hbm_cs #(.CB(CB), .ABW(ABW), .CAW(CAW), .PC(PC), .ARD(ARD), .CQD(CQD), .WDD(WDD),
+                .WPOST(WPOST), .WH(WH), .ACQ(ACQ), .AWD(AWD), .RCD(RCD), .PST(PST), .XSW(XSW),
+                .RHB(RHB), .WHB(WHB), .CPY(CPY)) u_cs (
     .clk, .rst, .n_cvalid, .n_cready, .n_cwe, .n_caddr, .n_csrc, .n_cslot, .n_wvalid, .n_wready,
     .n_wfree, .n_wdata, .n_wmask, .n_rvalid, .n_rdata, .n_wdone, .n_err, .o_crst(a_crst),
     .aclk, .p_we, .p_q, .p_slot, .p_d, .p_cntg,
@@ -264,8 +269,8 @@ module otpu_hbm_ch #(
     .b_i({r_v_a, r_d_a, cc_a, wc_a, bp_a, er_a, hd_a}),
     .b_o({r_v, r_d, cc, wc, bp, er, hd}));
   (* keep_hierarchy = "yes" *)
-  otpu_hbm_ac #(.CB(CB), .CAW(CAW), .PC(PC), .OAW(OAW), .ARD(ARD), .WOT(WOT), .NBK(NBK), .N(N),
-                .WH(WH), .ACQ(ACQ), .AWD(AWD), .BHW(BHW), .CPY(CPY)) u_ac (
+  otpu_hbm_ac #(.CB(CB), .ABW(ABW), .CAW(CAW), .PC(PC), .ROT(ROT), .J(J), .OAW(OAW), .ARD(ARD),
+                .WOT(WOT), .NBK(NBK), .N(N), .WH(WH), .ACQ(ACQ), .AWD(AWD), .BHW(BHW), .CPY(CPY)) u_ac (
     .aclk, .arst, .mwait,
     .c_v(c_v_a), .c_we(c_we_a), .c_seq(c_seq_a), .c_post(c_post_a), .c_a(c_a_a), .w_v(w_v_a),
     .w_d(w_d_a), .w_c(w_c_a), .rf(rf_a), .rq(rq_a),
@@ -337,6 +342,7 @@ endmodule
 // read credits, n_wdone's count and n_err into the core clock.
 module otpu_hbm_cs #(
   parameter int CB  = 128,
+  parameter int ABW = 256,                 // the AXI port's data bits (256 or 512)
   parameter int CAW = 22,
   parameter logic [4:0] PC = 5'd0,
   parameter int ARD = 64,
@@ -373,9 +379,9 @@ module otpu_hbm_cs #(
   output logic            o_crst,
   input  logic            aclk,
   output logic            p_we,
-  output logic [1:0][CB/32-1:0] p_q,
+  output logic [1:0][CB/(ABW/8)-1:0] p_q,
   output logic [4:0][XSW-1:0] p_slot,
-  output logic [255:0]    p_d,
+  output logic [ABW-1:0]  p_d,
   output logic [XSW+1:0]  p_cntg,
   // up the pipeline (into stage 0)
   output logic            c_v,
@@ -384,37 +390,43 @@ module otpu_hbm_cs #(
   output logic            c_post,
   output logic [CAW-1:0]  c_a,
   output logic            w_v,
-  output logic [(WH ? 145 : 289)-1:0] w_d,
+  output logic [(WH ? (9 * ABW / 16 + 1) : (9 * ABW / 8 + 1))-1:0] w_d,
   output logic            rf,              // a u_rd entry freed
   output logic            rq,              // the core's reset request (aclk)
   // down the pipeline (from stage 0)
   input  logic            r_v,
-  input  logic [255:0]    r_d,
+  input  logic [ABW-1:0]  r_d,
   input  logic            cc,              // a command FIFO entry freed
   input  logic            wc,              // a W FIFO entry freed
   input  logic            bp,              // a write beat answered
   input  logic            er,              // n_err (aclk)
   input  logic            hd               // the hold
 );
-  localparam int K    = CB / 32;
-  localparam int MAXB = 16 / K;
+  localparam int K    = CB / (ABW / 8);    // AXI beats a native beat
+  localparam int MAXB = (16 / K > 4) ? 4 : 16 / K;   // native beats a burst (<= 512 B)
   localparam int LB   = $clog2(MAXB);
   localparam int KW   = $clog2(K);
+  localparam int QPL  = ABW / 256;         // 256-bit u_rd lanes an AXI beat (1 or 2)
   localparam int WAW  = $clog2(WDD) + 1;
   localparam int RAW  = $clog2(ARD) + 1;
   localparam int CAC  = $clog2(ACQ + 1);
   localparam int CAD  = $clog2(AWD + 1);
   localparam int CW   = 16;
-  localparam int NL   = RHB ? K / 2 : K;   // u_rd's FIFOs (RHB: lanes of two AXI beats a native beat)
-  localparam int RLD  = RHB ? 2 * ARD : ARD;  // their entries
+  localparam int NL   = K * QPL;           // u_rd's FIFOs (the native beat's 256-bit quarters)
+  localparam int RLD  = ARD;               // their entries (a native beat)
   localparam int RLW  = $clog2(RLD) + 1;
   localparam int KP   = WHB ? K / 2 : K;   // AXI beats a u_wd entry
   localparam int KPW  = $clog2(KP);
-  localparam int WE   = KP * 288 + WHB;    // u_wd's entry: {mask, data} of KP AXI beats (WHB: and
+  localparam int ALW  = ABW + ABW / 8;     // an AXI beat's data and strobes
+  localparam int WE   = KP * ALW + WHB;    // u_wd's entry: {mask, data} of KP AXI beats (WHB: and
                                            //   its half, 1 the high one, on top)
   initial begin
-    if (K * 32 != CB || (K != 2 && K != 4)) $fatal(1, "otpu_hbm_cs: CB must be 64 or 128");
-    if ((RHB || WHB) && K != 4) $fatal(1, "otpu_hbm_cs: RHB / WHB need CB 128");
+    if (K * (ABW / 8) != CB || (K != 2 && K != 4)) $fatal(1, "otpu_hbm_cs: CB must be 64 or 128");
+    if (ABW != 256 && ABW != 512) $fatal(1, "otpu_hbm_cs: ABW must be 256 or 512");
+    if (NL != 4 && NL != 2) $fatal(1, "otpu_hbm_cs: NL (CB / 32) 2 or 4");
+    if (RHB && CB != 128) $fatal(1, "otpu_hbm_cs: RHB needs CB 128");
+    if (WHB && (CB != 128 || ABW != 256)) $fatal(1, "otpu_hbm_cs: WHB needs CB 128 and ABW 256");
+    if (CPY && ABW != 256) $fatal(1, "otpu_hbm_cs: CPY needs ABW 256");
     if (WHB && !WPOST) $fatal(1, "otpu_hbm_cs: WHB needs WPOST");
     if (ARD < 2 * MAXB || ARD != (1 << $clog2(ARD))) $fatal(1, "otpu_hbm_cs: ARD");
     if (PST < 1) $fatal(1, "otpu_hbm_cs: PST >= 1");
@@ -490,30 +502,42 @@ module otpu_hbm_cs #(
   end else begin : g_wdf
     assign wd_wd = {n_wmask, n_wdata};
   end
-  // u_rd: one FIFO an AXI beat of the native beat (RHB: a lane, AXI beats q and q + K / 2; RWR: a
-  // registered wready and write address, so the RAMs' write enables start from flip-flops at 450
-  // MHz; the credits keep them from filling, and nothing is written in a hold); popped together at
-  // the core clock. RHB: a beat's low half starts only with the whole beat in u_rd (each lane's
-  // read side sees both its entries) and neither the core's reset nor the hold up (rst, a_crst,
-  // a_hs2), and its high half goes the next cycle whatever the resets (rh_p): the read pointers
-  // reset (a_hs2) a cycle after a low half at the earliest, so the halves never straddle a reset
-  // and the adapter's toggle stays in step across one of 2 cycles or more
+  // u_rd: one FIFO a 256-bit quarter of the native beat (an AXI beat is one quarter, or two at
+  // ABW 512, written together; RWR: a registered wready and write address, so the RAMs' write
+  // enables start from flip-flops at 450 MHz; the credits keep them from filling, and nothing is
+  // written in a hold); popped together at the core clock. RHB: the whole native beat is popped
+  // into o_d and presented as two 64-byte halves, the low one first, the high one the next cycle
+  // whatever the resets (the adapter's toggle resets with rst and drops a half in a reset); a low
+  // half starts only with the whole beat in u_rd and neither the core's reset nor the hold up
   logic [NL-1:0][RLW-1:0] rd_ru;
-  logic           rh_p = 1'b0, rd_lo;
-  if (RHB) begin : g_rlo
-    assign rd_lo  = !rh_p && !rst && !a_crst && !a_hs2 && rd_ru[0] >= RLW'(2) && rd_ru[1] >= RLW'(2);
-    assign rd_pop = rd_lo || rh_p;
-  end else begin : g_rwh
-    assign rd_lo  = 1'b0;
-    assign rd_pop = &rd_rv;
+  logic           rd_lo;
+  logic [CB*8-1:0] o_d = '0;
+  logic           o_v = 1'b0, o_hi = 1'b0;
+  assign rd_lo  = !rst && !a_crst && !a_hs2 && (&rd_rv);
+  assign rd_pop = RHB ? (rd_lo && !o_v) : (&rd_rv);
+  if (RHB) begin : g_roh
+    always_ff @(posedge clk) begin
+      if (rd_pop) begin o_d <= {rd_rd}; o_v <= 1'b1; o_hi <= 1'b0; end
+      else if (o_v) begin
+        if (!o_hi) o_hi <= 1'b1;
+        else begin o_v <= 1'b0; o_hi <= 1'b0; end
+      end
+    end
+    assign n_rvalid = o_v;
+    assign n_rdata  = o_hi ? {(CB*4)'(0), o_d[CB*8-1 -: CB*4]} : {(CB*4)'(0), o_d[CB*4-1:0]};
+  end else begin : g_roh0
+    always_ff @(posedge clk) begin
+      n_rvalid <= rd_pop && !a_crst;
+      n_rdata  <= (CB*8)'(rd_rd);
+    end
   end
-  always_ff @(posedge clk) rh_p <= rd_lo;
   for (genvar q = 0; q < NL; q++) begin : g_rd
     logic [RLW-1:0] wu;
     (* keep_hierarchy = "yes" *)
     otpu_afifo #(.W(256), .DEPTH(RLD), .RWR(1'b1), .WCP(CPY ? 4 : 1)) u_rd (.wclk(aclk), .wrst(a_hr[q]),
-      .wvalid(rd_wv[q]), .wready(rd_wr[q]), .wdata(r_d), .wslot('0), .wcommit(), .wused(wu), .rclk(clk),
-      .rrst(a_hs2), .rvalid(rd_rv[q]), .rready(rd_pop), .rdata(rd_rd[q]), .rused(rd_ru[q]));
+      .wvalid(rd_wv[q]), .wready(rd_wr[q]), .wdata(r_d[256*(q % QPL) +: 256]), .wslot('0), .wcommit(),
+      .wused(wu), .rclk(clk), .rrst(a_hs2), .rvalid(rd_rv[q]), .rready(rd_pop), .rdata(rd_rd[q]),
+      .rused(rd_ru[q]));
     if (q == NL - 1) begin : g_wu
       assign rd_wused = wu;
     end
@@ -533,10 +557,6 @@ module otpu_hbm_cs #(
   logic [CAW-1:0] c_e = '0;                // the beat after the last command's
   assign c_sq = n_cwe == c_wel && n_csrc == c_src && n_caddr == c_e && n_caddr[LB-1:0] != '0;
   always_ff @(posedge clk) if (cq_wv) begin c_wel <= n_cwe; c_src <= n_csrc; c_e <= n_caddr + 1'b1; end
-  always_ff @(posedge clk) begin
-    n_rvalid <= RHB ? rd_pop : rd_pop && !a_crst;   // (RHB: rd_lo's own test)
-    n_rdata  <= (CB*8)'(rd_rd);              // (RHB: the low half)
-  end
   // n_wdone: the answered beats' count (aclk, gray), two flip-flops, decoded
   logic [CW-1:0] wacc, wacc_g;
   (* ASYNC_REG = "TRUE" *) logic [CW-1:0] wacc_s1, wacc_s2;
@@ -617,12 +637,12 @@ module otpu_hbm_cs #(
   logic            wp_v = 1'b0, wp_h = 1'b0, wp_take, wp_go, wp_end, wp_ld;
   (* max_fanout = 128 *) logic wp_nb;
   logic [KPW-1:0]  wp_q = '0;
-  logic [KP*256-1:0] wp_d;
-  logic [KP*32-1:0]  wp_m;
-  logic [255:0]    wp_bd;
-  logic [31:0]     wp_bm;
-  assign wp_bd   = wp_d[wp_q * 256 +: 256];
-  assign wp_bm   = wp_m[wp_q * 32 +: 32];
+  logic [KP*ABW-1:0] wp_d;
+  logic [KP*ABW/8-1:0] wp_m;
+  logic [ABW-1:0]  wp_bd;
+  logic [ABW/8-1:0] wp_bm;
+  assign wp_bd   = wp_d[wp_q * ABW +: ABW];
+  assign wp_bm   = wp_m[wp_q * (ABW / 8) +: ABW / 8];
   assign wp_take = wp_v && !wp_h && w_ok;            // an AXI beat's first part goes
   assign wp_go   = wp_take || (WH && wp_h);
   assign wp_end  = wp_go && wp_q == KPW'(KP - 1) && (!WH || wp_h);
@@ -641,11 +661,12 @@ module otpu_hbm_cs #(
         else begin wp_h <= 1'b0; wp_q <= wp_q + 1'b1; end
       end
     end
-    if (wp_nb) {wp_m, wp_d} <= wd_rd[KP*288-1:0];
+    if (wp_nb) {wp_m, wp_d} <= wd_rd[KP*ALW-1:0];
   end
   assign w_v = wp_go;
   if (WH) begin : g_wh
-    assign w_d = wp_h ? {wp_bd[255:128], wp_bm[31:16], 1'b1} : {wp_bd[127:0], wp_bm[15:0], 1'b0};
+    assign w_d = wp_h ? {wp_bd[ABW-1 -: ABW/2], wp_bm[ABW/8-1 -: ABW/16], 1'b1}
+                     : {wp_bd[ABW/2-1:0], wp_bm[ABW/16-1:0], 1'b0};
   end else begin : g_wf
     assign w_d = {wp_bd, wp_bm, 1'b0};
   end
@@ -662,7 +683,7 @@ module otpu_hbm_cs #(
     if (a_hold) s_q <= '0;
     else if (r_v) s_q <= s_q + 1'b1;
   for (genvar q = 0; q < NL; q++) begin : g_rdv
-    assign rd_wv[q] = r_v && !s_post && (s_q & KW'(NL - 1)) == KW'(q) && !a_rs2;
+    assign rd_wv[q] = r_v && !s_post && s_q == KW'(q / QPL) && !a_rs2;
   end
   // posted: PST register stages to the lane RAMs, the last one's quarter and entry in copies of
   // equal registers (DONT_TOUCH: one a lane RAM group, its fan-out the group's block RAMs; the
@@ -671,7 +692,7 @@ module otpu_hbm_cs #(
   logic [PST-1:0]           ps_v = '0;
   logic [PST-1:0][KW-1:0]   ps_q;                  // (stages 0 .. PST - 2: the last's are pl_*)
   logic [PST-1:0][XSW-1:0]  ps_s;
-  logic [PST-1:0][255:0]    ps_d;
+  logic [PST-1:0][ABW-1:0]  ps_d;
   (* dont_touch = "true" *) logic [1:0][K-1:0]   pl_q = '0;
   (* dont_touch = "true" *) logic [4:0][XSW-1:0] pl_s;
   logic                     pi_v;                  // the last stage's inputs
@@ -703,13 +724,13 @@ module otpu_hbm_cs #(
   assign p_cntg = p_g;
 
   // u_rd's frees (the core clock's pops, as the last FIFO's write side sees them: what it wrote less
-  // wused; RHB: its entries over 2, the native beats), a pulse each up the pipeline (rf) for the AXI
+  // wused; source 3's posted beats take no entry), a pulse each up the pipeline (rf) for the AXI
   // half's read credits
   logic [RLW-1:0] rd_wn = '0, rd_fl;
   logic [RAW-1:0] rd_fs = '0, fr_p = '0, rd_f, fr_n;
   logic           fr_v = 1'b0;
   assign rd_fl = rd_wn - rd_wused;
-  assign rd_f = RAW'(rd_fl >> RHB);
+  assign rd_f = RAW'(rd_fl);
   assign fr_n = fr_p + (rd_f - rd_fs) - RAW'(fr_v);
   always_ff @(posedge aclk)
     if (a_hold) begin rd_wn <= '0; rd_fs <= '0; fr_p <= '0; fr_v <= 1'b0; end
@@ -737,10 +758,10 @@ module otpu_hbm_cs #(
                wd_rd[WE-1] ? "high" : "low", wp_x ? "high" : "low");
       wp_x <= !wp_x;
     end
-  // RHB: a beat's high half in u_rd when it goes (rd_lo saw both lanes' entries)
+  // RHB: a beat is loaded from u_rd only between two presentations (o_d holds it whole)
   always_ff @(posedge clk)
-    if (RHB && rh_p && !(&rd_rv) && !a_hs1 && !a_hs2)
-      $error("otpu_hbm_ch %0d: a read beat's high half not in u_rd", PC);
+    if (RHB && o_v && rd_pop)
+      $error("otpu_hbm_ch %0d: a read beat loaded over the one presented", PC);
   always_ff @(posedge clk)
     if (WPOST && n_wvalid && !a_hs2 && !a_crst && !wd_wr)
       $error("otpu_hbm_ch %0d: a posted write into a full u_wd (n_wfree)", PC);
@@ -753,8 +774,14 @@ endmodule
 // and n_wdone's pulses, the drain and the hold, the response checks.
 module otpu_hbm_ac #(
   parameter int CB  = 128,
+  parameter int ABW = 256,                 // the AXI port's data bits (256 or 512)
   parameter int CAW = 22,
   parameter logic [4:0] PC = 5'd0,
+  parameter bit ROT = 1'b0,                // the 4-pseudo-channel interleave of the HBM port's 1 GiB
+                                           // (see axa): the channel's byte o at
+                                           // {J, o[29], o[12], o[28:13], o[11:0]}, a 4 KiB page a
+                                           // pseudo-channel (256 MiB each), the two at bit 29 next
+  parameter logic [2:0] J = 3'd0,          // ROT: the channel's index in the card's 8 GiB
   parameter int OAW = 34,
   parameter int ARD = 64,
   parameter int WOT = 16,
@@ -777,13 +804,13 @@ module otpu_hbm_ac #(
   input  logic            c_post,
   input  logic [CAW-1:0]  c_a,
   input  logic            w_v,
-  input  logic [(WH ? 145 : 289)-1:0] w_d,
+  input  logic [(WH ? (9 * ABW / 16 + 1) : (9 * ABW / 8 + 1))-1:0] w_d,
   input  logic [(CPY ? (WH ? 3 : 1) : 1)-1:0][1:0] w_c,   // CPY: {w_v, w_d[0]} in copies
   input  logic            rf,
   input  logic            rq,
   // down the pipeline (into stage N)
   output logic            r_v,
-  output logic [255:0]    r_d,
+  output logic [ABW-1:0]  r_d,
   output logic            cc,
   output logic            wc,
   output logic            bp,
@@ -796,8 +823,8 @@ module otpu_hbm_ac #(
   output logic [3:0]      m_awlen,
   output logic            m_wvalid,
   input  logic            m_wready,
-  output logic [255:0]    m_wdata,
-  output logic [31:0]     m_wstrb,
+  output logic [ABW-1:0]  m_wdata,
+  output logic [ABW/8-1:0] m_wstrb,
   output logic            m_wlast,
   input  logic            m_bvalid,
   output logic            m_bready,
@@ -808,17 +835,18 @@ module otpu_hbm_ac #(
   output logic [3:0]      m_arlen,
   input  logic            m_rvalid,
   output logic            m_rready,
-  input  logic [255:0]    m_rdata,
+  input  logic [ABW-1:0]  m_rdata,
   input  logic [1:0]      m_rresp,
   input  logic            m_rlast,
   output logic [3:0]      ev,
-  output logic [$clog2(16 / (CB / 32)):0] ev_n
+  output logic [$clog2(512 / CB):0] ev_n
 );
-  localparam int K    = CB / 32;           // AXI beats per native beat
-  localparam int MAXB = 16 / K;            // native beats per burst (16 AXI beats)
+  localparam int K    = CB / (ABW / 8);    // AXI beats per native beat
+  localparam int MAXB = (16 / K > 4) ? 4 : 16 / K;   // native beats per burst (<= 512 B, and 16 AXI beats)
   localparam int LB   = $clog2(MAXB);      // the block's beat bits
   localparam int KW   = $clog2(K);
   localparam int AB   = $clog2(CB);        // byte bits of a native beat
+  localparam int ALW  = ABW + ABW / 8;     // an AXI beat's data and strobes
   localparam int PCW  = OAW - CAW - AB;    // PC's bits in the AXI address
   localparam int HZB  = BHW != 0 ? BHW - 1 - AB : 0;     // (BHW: the beat bit from which on)
   localparam int NW   = LB + 1;            // a burst's native beats, 1 .. MAXB
@@ -831,7 +859,10 @@ module otpu_hbm_ac #(
   localparam int HL   = 2 * (N + 1) + 4 > 16 ? 2 * (N + 1) + 4 : 16;  // the hold's cycles
   localparam int HW   = $clog2(HL + 1);
   initial begin
-    if (K * 32 != CB || (K != 2 && K != 4)) $fatal(1, "otpu_hbm_ac: CB must be 64 or 128");
+    if (K * (ABW / 8) != CB || (K != 2 && K != 4)) $fatal(1, "otpu_hbm_ac: CB must be 64 or 128");
+    if (ABW != 256 && ABW != 512) $fatal(1, "otpu_hbm_ac: ABW must be 256 or 512");
+    if (CPY && ABW != 256) $fatal(1, "otpu_hbm_ac: CPY needs ABW 256");
+    if (ROT && (CAW + AB != 30 || OAW != 33)) $fatal(1, "otpu_hbm_ac: ROT needs a channel of 2^30 bytes and OAW 33");
     if (PCW < 0 || PCW < 5 && (PC >> PCW) != 5'd0)
       $fatal(1, "otpu_hbm_ac: CAW + log2(CB) beyond OAW, or PC beyond its OAW - CAW - log2(CB) bits");
     if (ARD < 2 * MAXB || ARD != (1 << $clog2(ARD))) $fatal(1, "otpu_hbm_ac: ARD");
@@ -839,6 +870,15 @@ module otpu_hbm_ac #(
     if (BHW != 0 && (HZB < LB || HZB >= CAW)) $fatal(1, "otpu_hbm_ac: BHW (a block's bit .. the channel's)");
     if (AWN < MAXB || AWD != (1 << $clog2(AWD))) $fatal(1, "otpu_hbm_ac: AWD (a burst's beats at least)");
   end
+  // the port's byte address of a native beat: PC x 2^(CAW + log2 CB) + {a, 0}, or ROT: the
+  // channel's 1 GiB remapped onto its four pseudo-channels (a 4 KiB page each; a burst is a 512-byte
+  // block of the channel, so one page, and its beats are contiguous in the port's address too)
+  function automatic logic [OAW-1:0] axa(input logic [CAW-1:0] a);
+    logic [CAW+AB-1:0] o;
+    o = {a, AB'(0)};
+    if (ROT) return OAW'({J, o[29], o[12], o[28:13], o[11:0]});
+    else     return OAW'({PC, o});
+  endfunction
   // the hazard bucket of a beat: its 512-byte block's index, XOR-folded
   function automatic logic [BKW-1:0] bkh(input logic [CAW-1:0] a);
     logic [BKW-1:0] h;
@@ -970,7 +1010,7 @@ module otpu_hbm_ac #(
   logic [CAW-1:0] ar_a;
   logic [NW-1:0]  ar_n;
   assign m_arvalid = ar_v;
-  assign m_araddr  = OAW'({PC, ar_a, AB'(0)});
+  assign m_araddr  = axa(ar_a);
   assign m_arlen   = 4'(ar_n * K - 1);
   always_ff @(posedge aclk) begin
     if (urq) ar_v <= 1'b0;
@@ -1027,7 +1067,7 @@ module otpu_hbm_ac #(
   logic [CAW-1:0] aw_a;
   logic [NW-1:0]  aw_n;
   assign m_awvalid = aw_v;
-  assign m_awaddr  = OAW'({PC, aw_a, AB'(0)});
+  assign m_awaddr  = axa(aw_a);
   assign m_awlen   = 4'(aw_n * K - 1);
   always_ff @(posedge aclk) begin
     if (urq) aw_v <= 1'b0;
@@ -1039,28 +1079,31 @@ module otpu_hbm_ac #(
   // w_lo); an entry popped is a credit back (wc). wd_rused: the native beats all in it, less those
   // the W engine has started on
   logic           wf_wv, wf_wr, wf_rv, wf_rr;
-  logic [287:0]   wf_wd, wf_rd;
+  logic [ALW-1:0] wf_wd, wf_rd;
   logic [KW-1:0]  wf_q = '0;               // the AXI beat of the native beat it takes next
   logic [WAW-1:0] wf_in = '0, wf_ld = '0, wd_rused;
   // CPY: the enables from w_c, stage N's copies of w_v and w_d[0] (at WH copy g for w_lo's half g,
   // copy 2 for the W FIFO's write; B1, bcu1525-x2: stage N's w_v into w_lo's 144 enables and the
   // W FIFO's RAMs' write enables)
   if (WH) begin : g_wj
-    logic [143:0] w_lo;
+    localparam int HS  = ABW / 16;         // a half's strobe bits
+    localparam int HD  = ABW / 2;          // and its data bits
+    logic [HS+HD-1:0] w_lo;
     if (CPY) begin : g_c
       always_ff @(posedge aclk)
-        for (int b = 0; b < 144; b++) if (w_c[b / 72][1] && !w_c[b / 72][0]) w_lo[b] <= w_d[b + 1];
+        for (int b = 0; b < HS + HD; b++)
+          if (w_c[b / 72][1] && !w_c[b / 72][0]) w_lo[b] <= w_d[b + 1];
       assign wf_wv = w_c[2][1] && w_c[2][0];
     end else begin : g_1
-      always_ff @(posedge aclk) if (w_v && !w_d[0]) w_lo <= w_d[144:1];
+      always_ff @(posedge aclk) if (w_v && !w_d[0]) w_lo <= w_d[HS+HD:1];
       assign wf_wv = w_v && w_d[0];
     end
-    assign wf_wd = {w_d[16:1], w_lo[15:0], w_d[144:17], w_lo[143:16]};
+    assign wf_wd = {w_d[HS:1], w_lo[HS-1:0], (w_d[HS+HD:HS+1]), (w_lo[HS+HD-1:HS])};
   end else begin : g_wjf
     assign wf_wv = CPY ? w_c[0][1] : w_v;
-    assign wf_wd = {w_d[32:1], w_d[288:33]};
+    assign wf_wd = {w_d[ABW/8:1], w_d[ALW:ABW/8+1]};
   end
-  otpu_sfifo #(.W(288), .DEPTH(AWD), .RO(1'b1), .HCP(CPY ? 4 : 1)) u_wf (.clk(aclk), .rst(a_hold),
+  otpu_sfifo #(.W(ALW), .DEPTH(AWD), .RO(1'b1), .HCP(CPY ? 4 : 1)) u_wf (.clk(aclk), .rst(a_hold),
     .wvalid(wf_wv), .wready(wf_wr), .wdata(wf_wd), .rvalid(wf_rv), .rready(wf_rr), .rdata(wf_rd));
   always_ff @(posedge aclk) wc <= wf_rr && wf_rv && !a_hold;
   assign wd_rused = wf_in - wf_ld;
@@ -1086,8 +1129,8 @@ module otpu_hbm_ac #(
     .wready(wbn_wr), .wdata(p_n), .rvalid(wbn_rv), .rready(w_nb && !(w_bv && w_left != NW'(1)) && wbn_rv),
     .rdata(wbn_rd));
   assign m_wvalid = w_bv;
-  assign m_wdata  = wf_rd[255:0];
-  assign m_wstrb  = wf_rd[287:256];
+  assign m_wdata  = wf_rd[ABW-1:0];
+  assign m_wstrb  = wf_rd[ALW-1:ABW];
   assign m_wlast  = w_q == KW'(K - 1) && w_left == NW'(1);
   assign wf_rr    = w_bv && m_wready;
   assign w_nb     = !w_bv || (m_wready && w_q == KW'(K - 1));  // the native beat ends (or none)

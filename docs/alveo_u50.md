@@ -30,22 +30,26 @@ first estimate used.
 
 ## 2. Does the design fit? (measured: 100 MHz synthesis, 2026-12-02)
 
-The first image (v1: 100 MHz, `OTPU_WG_HBM`, no hmux) synthesizes to:
+Both images (100 MHz, `OTPU_WG_HBM`, no hmux) synthesize to (v1 = four 512-bit AXI4 pairs and
+256-bit bridges; v2 = eight 512-bit AXI3 channel ports and `NAT_XQB 1`):
 
-| resource | used | full part | share | (xsa user region) |
-|---|---|---|---|---|
-| LUT (logic + LUTRAM + SRL) | 452,430 | 871,680 | **52 %** | (64 %) |
-| FF | 566,540 | 1,743,360 | **33 %** | (40 %) |
-| DSP | 1,504 | 5,952 | **25 %** | (31 %) |
-| BRAM36-equivalent (394 x 36 + 45 x 18) | 416.5 | 1,344 | **31 %** | (37 %) |
-| URAM | 156 | 640 | **24 %** | (29 %) |
+| resource | v1 | v2 | full part | v2 share | (xsa user region) |
+|---|---|---|---|---|---|
+| LUT (logic + LUTRAM + SRL) | 452,430 | 494,732 | 871,680 | **57 %** | (70 %) |
+| FF | 566,540 | 638,365 | 1,743,360 | **37 %** | (45 %) |
+| DSP | 1,504 | 1,504 | 5,952 | **25 %** | (31 %) |
+| BRAM36-equivalent (394 x 36 + 45 x 18) | 416.5 | 416.5 | 1,344 | **31 %** | (37 %) |
+| URAM | 156 | 156 | 640 | **24 %** | (29 %) |
 
-Where it is: `u_sys` (the slice) 219,311 LUTs, 243,390 FF, 310 RAMB36 + 41 RAMB18, 156 URAM,
-1,504 DSP; `u_bd` (XDMA, the HBM IP and the **four per-port SmartConnects**) 231,122 LUTs,
-322,145 FF, 84 RAMB36 + 4 RAMB18. The SmartConnects are the HBM path's extra cost against the
-U250's MIG + `otpu_mig_hmux`.
+Where v2 is: `u_sys` (the slice) 217,460 LUTs, 279,011 FF, 310 RAMB36 + 41 RAMB18, 156 URAM,
+1,504 DSP (v1: 219,311 / 243,390 — the wider posted path's FF, the wider bridges' LUTs are a wash);
+`u_bd` (XDMA, the HBM IP and the **four per-port SmartConnects**) 275,272 LUTs, 358,349 FF, 84
+RAMB36 + 4 RAMB18 (v1: 231,122 / 322,145). Each `sc_p<d>` grows from 37,826 to 48,856 LUTs: the
+port's second 512-bit AXI3 slave, its 64-byte-beat FIFOs and the wider arbitration. The
+SmartConnects are the HBM path's extra cost against the U250's MIG + `otpu_mig_hmux`; v2 pays
+about 11k LUTs a port more for the doubled channel rate.
 
-The risk is not area but **two SLRs instead of four**: the slice's 219,311 LUTs go in SLR1 (about
+The risk is not area but **two SLRs instead of four**: the slice's 217,460 LUTs go in SLR1 (about
 half of that SLR's ~436k), `u_bd` in SLR0. Synthesis does not assign SLRs (`report_utilization
 -slr` reads 0 before placement); the floorplan (§6) does, and implementation decides. The 100 MHz
 image does close (WNS +0.002 ns, §6.4), but with essentially no margin, in the 300 MHz `aclk`
@@ -60,14 +64,15 @@ The failing `acc_clk` path is the VPU's, `u_vpu/g_comp` `lp_m_reg[cls][2]` -> `w
 8.610 ns of data, **7.785 ns (90 %) of it routing**, across X31 -> X65 with fan-out-294/125 nets.
 The same RTL closes 150 MHz on the U250 (`acc_clk` +0.322 at 6.664), so the gap is the U50's 2-SLR
 placement (SLR1 at 76 % CLB sites), not the RTL: v2's 150 MHz needs the VPU's pblock/columns (or
-those nets pipelined) before the clock. v1 stays at 100 MHz regardless: its 256-bit bridge is
-76.8 GB/s, so a faster core would only stall against the bridge (§4).
+those nets pipelined) before the clock. Both images stay at 100 MHz: v1's 256-bit bridge would only
+stall (§4), and v2's 512-bit one is synthesized and simulated at 100 MHz, where the native side caps it at
+102.4 GB/s anyway.
 
 ## 3. Memory plan
 
 The HBM IP (`hbm:1.0`) exposes **32 pseudo-channels, 256 MiB each, on AXI3 256-bit slave ports**
 (`SAXI_00` .. `SAXI_31`) at fixed global addresses. The block design groups them 8 a port behind one
-SmartConnect (`sc_p<d>`), and the top maps the slice's pairs and the host's DMA onto that:
+SmartConnect (`sc_p<d>`), and the top maps the slice's channels and the host's DMA onto that:
 
 | | |
 |---|---|
@@ -76,21 +81,36 @@ SmartConnect (`sc_p<d>`), and the top maps the slice's pairs and the host's DMA 
 | CAW | 23 (1 GiB / 128 B) |
 | AW | 33 (8 GiB) |
 | host DMA | channel j at `j x 1 GiB` — the same layout as the WG targets' |
-| DIMM-like ports | port d has channels 2d, 2d+1 in `[d x 2 GiB, (d+1) x 2 GiB)` |
+| port group | port d has channels 2d, 2d+1 in `[d x 2 GiB, (d+1) x 2 GiB)` |
 | pseudo-channels | port d: `8d .. 8d+7`, 256 MiB each at `d x 2 GiB + k x 256 MiB` |
+| a channel's | 4 pseudo-channels, `4j .. 4j+3`, all in one stack's 4 GiB |
 
-The two virtual channels of a port **interleave at 4 KiB** (the pair's
-`{o[CL-1:12], s, o[11:0]}`, s at bit 12), so each 1 GiB channel is striped across all 8 of the
-port's pseudo-channels — 128 MiB in each 256 MiB one — not four contiguous pseudo-channels. The
-host's DMA takes the same permutation (the top's `remap()`), so it reaches channel j at
-`j x 1 GiB` and sees the same striping the accelerator does. The 4 KiB page is also what keeps a
-burst whole and lets the channels share the HBM's banks, as on the U250's DDR4.
+The v2 bridge is **one 512-bit AXI3 port a channel** (`otpu_hbm_ch` ABW 512, 64-byte beats, no IDs);
+each channel's port is its own slave on `sc_p<d>` (`S_AXI_P<d>_<c>`, S00/S01), beside the host's DMA
+(S02). A port group's two channel slaves and its 8 pseudo-channel MIs share the SmartConnect, which does
+the 512 -> 256 width conversion; the host's slave is the one on `xdma_aclk`, so that path also
+crosses (the two channel slaves are already on `aclk`).
+
+Address: the bridge emits the channel's global address itself (`otpu_hbm_ac`'s ROT map), byte `o`
+of channel `j` at
+
+```
+{j, o[29], o[12], o[28:13], o[11:0]}
+```
+
+so the 4-pseudo-channel selector is `{o[29], o[12]}` (the port-group segment's bits 29:28), the
+4 KiB page offset `o[11:0]` stays in place, and the page index `o[28:13]` sits above it. A channel
+is therefore striped over its 4 pseudo-channels, **4 KiB a page**, all in one stack: the bridge's
+read window (ARD 32 native beats = 4 KiB, and the posted writes in flight) keeps all four MIs fed.
+The host's DMA takes the same permutation (the top's `remap_v2`), so it reaches channel j at
+`j x 1 GiB` and sees the same layout the accelerator does. A burst (<= 512 B) is whole inside a
+4 KiB page and inside one pseudo-channel.
 
 `targets/alveo-u50.toml` is this machine (platform id 9, ARCH_HASH `0x945866b3`). Two images
 compile against it today with no change: LFM2.5-230M 0.266 GiB and Qwen3.5-2B 1.817 GiB, both
 inside 8 GiB with room for KV.
 
-## 4. Bandwidth: what the first image can and cannot do
+## 4. Bandwidth: the two images
 
 Port W is `WG x D = 1 KiB` a core cycle, so the accelerator asks:
 
@@ -99,24 +119,30 @@ Port W is `WG x D = 1 KiB` a core cycle, so the accelerator asks:
 | 100 MHz | 102.4 GB/s | 316 GB/s | 76.8 GB/s |
 | 150 MHz | 153.6 GB/s | 316 GB/s | 76.8 GB/s |
 
-The U50's HBM is never the limit. The **bridge to it is**:
+The U50's HBM is never the limit. The **bridge to it** is:
 
-| image | channel bridge | ceiling |
+| image | channel bridge | AXI side |
 |---|---|---|
-| v1 | 2 x 256-bit `otpu_hbm_ch` a port (the U250's), 4 ports | 4 x 2 x 32 B x 300 MHz = **76.8 GB/s** |
-| v2 | 512-bit a channel (two 256-bit pseudo-channel MIs) | 8 x 64 B x 300 MHz = **153.6 GB/s** |
+| v1 | 2 x 256-bit `otpu_hbm_ch` a port (the U250's), 4 ports, 4 x 512-bit AXI4 SIs | 4 x 2 x 32 B x 300 MHz = **76.8 GB/s** |
+| v2 | 1 x 512-bit `otpu_hbm_ch` a channel, 8 channels, 8 x 512-bit AXI3 SIs | 8 x 64 B x 300 MHz = **153.6 GB/s** |
 
-Each port's SmartConnect has 8 pseudo-channel MIs (8 x 32 B x 300 MHz = 76.8 GB/s of headroom a
-port, 307 GB/s for the four: the HBM's peak), but the v1 accelerator's pair only asks 2 x 9.6 =
-19.2 GB/s of it; the host's DMA shares the same pseudo-channels. v1 is a bring-up image that runs at
-the U250's speed on the U50 (same 76.8 GB/s, same clock) and proves PCIe, the HBM IP, the
-initialization handshake and the host stack. **v2 is the one that uses the card**: 153.6 GB/s = 2x
-the U250, so decode on a resident model is ~2x after the same DRAM efficiency. For Qwen3.5-2B the
-payload arithmetic is the ceiling: 1.904 GB of int8 weights at 153.6 GB/s is **80.7 tok/s** at
-100 %, so at the U250's measured 82 % (63.1 GB/s, 33.1 tok/s) the U50 lands at **65-80 tok/s**
-(projection; the fp4 image, 1.249 GB, 100-115 against the U250's 46.7). The bridge widening is the
-AXI half's 256 -> 512 bits and each channel fanning out to two of its port's pseudo-channels, a
-change inside `otpu_hbm_ch` and the block design, not in the slice or the memory map.
+v1 proved the platform: PCIe, the HBM IP, the initialization handshake and the host stack, at the
+U250's 76.8 GB/s and clock (the checked-in image, section 6). It is a 256-bit bridge because the
+BCU1525's is; the U50's 8 channels were virtual (four 512-bit AXI4 pairs).
+
+v2 is the one the card is for: the posted path widens from 256 to 512 bits (`NAT_XQB` 2 -> 1: two
+32-byte writes a 128-byte beat instead of four), each channel gets its own 512-bit AXI3 bridge and
+its own HBM port group, and the address map stripes the channel over its stack's four
+pseudo-channels at 4 KiB. **The 153.6 GB/s is the AXI side's arithmetic** (8 ports x 64 B x
+300 MHz); the HBM IP's own ports are 256 bits, so what the card sustains through the SmartConnects
+is a measurement for a programmed run (none yet — section 7). The 100 MHz native side caps at
+102.4 GB/s either way; 150 MHz is what lets 153.6 through, and it is a placement problem (section
+2), not a clock change.
+
+At the U250's measured 82 % of the link (63.1 GB/s, Qwen3.5-2B int8 at 33.1 tok/s) the v2
+projection is ~2x: 1.904 GB of int8 weights at 153.6 GB/s is 80.7 tok/s at 100 %, so 65-80 tok/s
+at 82 % (projection; fp4 1.249 GB: 100-115 against the U250's 46.7). All the same caveat: these
+are projections from the U250's measured efficiency, not numbers from the U50.
 
 ## 5. Clocks
 
@@ -132,7 +158,7 @@ initialization and the governor running while the link is down.
 | `pcie_refclk` | AF9/AF8, 100 MHz | IBUFDS_GTE4: `O` (GTREFCLK) -> XDMA's `sys_clk_gt`, `ODIV2` -> XDMA's `sys_clk` |
 | `core_clk` | MMCM VCO 1200 / 12 (100 MHz) | control side, governor |
 | `acc_clk2x` | VCO / 6 (200 MHz) | the top's BUFGCE_DIV pair -> `acc_clk` 100 MHz |
-| `aclk` | VCO / 4 (300 MHz) | the channel bridges, the HBM's `AXI_*_ACLK` and the pairs' AXI halves |
+| `aclk` | VCO / 4 (300 MHz) | the channel bridges and the HBM's `AXI_*_ACLK` |
 | `xdma_aclk` | 250 MHz | XDMA |
 | `hbmref` | VCO / 12 (100 MHz) | the HBM IP's `HBM_REF_CLK_0/1` and APB clocks |
 
@@ -158,15 +184,18 @@ the MMCM's divides and probably `aclk`'s 300 MHz — see §7.
    settings, `PCIE4C_X1Y0`, `pl_link_cap_max_link_width X16`; no GT quad selection, which the IP
    caps at x8), the clock wizard above (fed from the CMC clock through IBUFDS + BUFG),
    `hbm:1.0` (`USER_HBM_STACK 2`, `USER_HBM_DENSITY 4GB`, `USER_APB_EN false`: 8 GB, 32
-   pseudo-channels), the per-port SmartConnects (`sc_p<d>`: 2 SIs on `aclk`/`xdma_aclk`, 8 MIs on
-   `aclk`), the reset tree, the SYSMON and the control interconnect. `validate_bd_design` passes;
+   pseudo-channels), the per-port SmartConnects (`sc_p<d>`, v2: 3 SIs — the port's two channels'
+   512-bit AXI3 slaves at `aclk`, the host's at `xdma_aclk` — 8 MIs on `aclk`), the reset tree, the
+   SYSMON and the control interconnect. `validate_bd_design` passes;
    the only warnings are `BD 41-927` on `hbm_0/AXI_*_ACLK` (the IP will not take a pin property
    change, but the pin's `FREQ_HZ 300000000` already equals `USER_AXI_CLK_FREQ 300`) and the
    SmartConnect's dangling arbitration nets.
-2. **The top's HBM variant** `otpu_fpga_top_bcu_wg` + `OTPU_WG_HBM` (v1): no `ddr4_*` pins, no
-   MIG, no `otpu_mig_hmux`, no `DCIRESET`; the pair's port (`S_AXI_P<d>`) and the host's window
-   (`S_AXI_H<d>`, gated and remapped) go straight to `sc_p<d>`'s two slaves at `d x 2 GiB +` the
-   paired interleave. The HBM initializes itself (`USER_APB_EN false`), so `calib` is the
+2. **The top's HBM variant** `otpu_fpga_top_bcu_wg` + `OTPU_WG_HBM`: no `ddr4_*` pins, no MIG,
+   no `otpu_mig_hmux`, no `DCIRESET`. In v2 the 8 bridges' AXI halves (`p_*`, 512-bit AXI3, no IDs)
+   and the host's window (`S_AXI_H<d>`, gated and `remap_v2`'d, plus `d x 2 GiB`) go straight to
+   `sc_p<d>`'s slaves; each bridge emits its channel's global ROT address itself. (v1 carried the
+   four 512-bit AXI4 pairs' ports the same way, at `d x 2 GiB +` the old paired interleave.) The
+   HBM initializes itself (`USER_APB_EN false`), so `calib` is the
    synchronized `apb_complete_0 && apb_complete_1` (level, 100 MHz APB -> `core_clk`), and the
    DRAM trips (`cattrip_0/1`) OR into the governor's over-temperature alarm. `mig_rst` and
    `dci_ok` are constant in this build. The card's `CATTRIP` strap (package pin J18) is a

@@ -60,6 +60,15 @@ BUILDS = {
     "bcn5": dict(RHB=1, WPOST=1, N=5, WH=1, ARD=32, XSW=11),
     "bcn5c": dict(RHB=1, WPOST=1, N=5, WH=1, ARD=32, XSW=11, CPY=1),
     "bcn2c": dict(RHB=1, WPOST=1, N=2, WH=1, ARD=32, XSW=11, CPY=1),
+    # the Alveo U50's v2 bridges: a 512-bit AXI port (64-byte beats), its HBM 4-pseudo-channel
+    # interleave (ROT), the slice's pipeline (N 8, W half width), posted reads and half beats
+    "w512": dict(ABW=512),
+    "w512r": dict(ABW=512, ROT=1),
+    "w512rp": dict(ABW=512, ROT=1, WPOST=1),
+    "w512rh": dict(ABW=512, ROT=1, WPOST=1, RHB=1),
+    "w512rn8": dict(ABW=512, ROT=1, WPOST=1, RHB=1, N=8, WH=1),
+    "w512rn8f": dict(ABW=512, ROT=1, WPOST=1, RHB=1, N=8),
+    "w512u50": dict(ABW=512, ROT=1, WPOST=1, RHB=1, N=5, WH=1),  # the U50's v2 build exactly
 }
 
 SCEN = {
@@ -178,6 +187,26 @@ FUNC += [("hbn3", s) for s in ["default", "small", "partial", "areset", "aresets
                                "post30", "postreset", "hreset", "drainedge"]]
 FUNC += [("hbn8", s) for s in ["default", "small", "partial", "areset", "aresetshort", "seqmix",
                                "post30", "postreset", "hreset", "hresetl", "drainedge2"]]
+# the 512-bit port (ABW 512: two 256-bit u_rd quarters a beat, 2 AXI beats a native beat)
+FUNC += [("w512", s) for s in ["default", "seed2", "small", "hazard", "hazardlat", "partial",
+                               "slowcore", "rgap", "rgapmix", "areset", "aresetshort", "seqrd",
+                               "seqwr", "seqmix", "credstress", "wlead", "post30", "post100",
+                               "postmix", "postseq", "hreset", "drainedge"]]
+FUNC += [("w512r", s) for s in ["default", "seed2", "small", "hazard", "hazardlat", "partial",
+                                "slowcore", "rgap", "rgapmix", "areset", "aresetshort", "seqrd",
+                                "seqwr", "seqmix", "credstress", "wlead", "post30", "post100",
+                                "postmix", "postseq", "hreset", "drainedge"]]
+FUNC += [("w512rp", s) for s in ["default", "small", "partial", "areset", "seqmix", "post30",
+                                 "postreset", "hreset"]]
+FUNC += [("w512rh", s) for s in HBF]
+FUNC += [("w512rn8", s) for s in ["default", "small", "partial", "areset", "aresetshort", "seqmix",
+                                  "post30", "postreset", "hreset", "hresetl", "drainedge2"]]
+FUNC += [("w512rn8f", s) for s in ["default", "small", "partial", "seqwr", "areset", "post30",
+                                   "postreset"]]
+FUNC += [("w512u50", s) for s in ["default", "seed2", "small", "hazard", "partial", "slowcore",
+                                  "rgapmix", "areset", "aresetshort", "seqrd", "seqwr", "seqmix",
+                                  "credstress", "post30", "post100", "postmix", "postseq",
+                                  "hreset", "drainedge", "drainedge2"]]
 BCF = ["default", "seed2", "small", "hazard", "partial", "rgap", "rgapmix", "slowcore", "areset",
        "aresetshort", "skew", "seqrd", "seqmix", "credstress", "wlead", "post30", "postwide", "postreset",
        "postcred", "hreset", "hresetp", "drainedge", "drainedge2"]
